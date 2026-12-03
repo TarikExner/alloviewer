@@ -1793,38 +1793,38 @@ def _supplement_level(metric_level: str) -> str:
     return "image" if metric_level == "PER_IMAGE" else "tile"
 
 
-def _supplement_read_csv(path: str | _SupplementPath) -> _supp_pd.DataFrame:
+def _supplement_read_csv(path: str | _SupplementPath) -> pd.DataFrame:
     path = _SupplementPath(path)
     if not path.is_file():
         raise FileNotFoundError(f"Missing comparison CSV: {path}")
-    frame = _supp_pd.read_csv(path, low_memory=False)
+    frame = pd.read_csv(path, low_memory=False)
     if frame.empty:
         raise ValueError(f"Empty comparison CSV: {path}")
     return frame
 
 
-def _supplement_require(frame: _supp_pd.DataFrame, columns, source: str) -> None:
+def _supplement_require(frame: pd.DataFrame, columns, source: str) -> None:
     missing = sorted(set(columns) - set(frame.columns))
     if missing:
         raise KeyError(f"{source}: missing required columns {missing}")
 
 
-def _supplement_numeric(frame: _supp_pd.DataFrame, metrics, source: str) -> _supp_pd.DataFrame:
+def _supplement_numeric(frame: pd.DataFrame, metrics, source: str) -> pd.DataFrame:
     _supplement_require(frame, metrics, source)
     frame = frame.copy()
     for key in metrics:
-        frame[key] = _supp_pd.to_numeric(frame[key], errors="coerce")
+        frame[key] = pd.to_numeric(frame[key], errors="coerce")
         valid = frame[key].dropna()
-        if not _supp_np.isfinite(valid).all() or not valid.between(0, 1).all():
+        if not np.isfinite(valid).all() or not valid.between(0, 1).all():
             raise ValueError(f"{source}: {key} contains invalid values (expected [0, 1])")
     return frame
 
 
 def _supplement_paired_metric(
-    frame: _supp_pd.DataFrame,
+    frame: pd.DataFrame,
     metric: str,
     methods: tuple[str, ...] = SUPPLEMENT_METHODS,
-) -> _supp_pd.DataFrame:
+) -> pd.DataFrame:
     """Retain the exact same source image/tile for the two methods."""
     _supplement_require(frame, ["image_id", "algorithm", metric], "metric pairing")
     selected = frame.loc[frame["algorithm"].isin(methods),
@@ -1843,7 +1843,7 @@ def _supplement_paired_metric(
 
 def plot_segmentation_supplement_metric(
     ax,
-    frame: _supp_pd.DataFrame,
+    frame: pd.DataFrame,
     metric: str,
     title: str,
     *,
@@ -1870,7 +1870,7 @@ def plot_segmentation_supplement_metric(
     else:
         if max_strip_points < 1:
             raise ValueError("max_strip_points must be >=1 or None")
-        dots = _supp_pd.concat([
+        dots = pd.concat([
             block.sample(n=min(len(block), max_strip_points), random_state=187)
             for _, block in paired.groupby("algorithm", sort=False)
         ], ignore_index=True)
@@ -1886,7 +1886,7 @@ def plot_segmentation_supplement_metric(
     ax.set_ylabel("")
     ax.set_title(title, fontsize=_supp_cfg.TITLE_SIZE)
     ax.set_ylim(-0.025, 1.025)
-    ax.set_yticks(_supp_np.linspace(0, 1, 6))
+    ax.set_yticks(np.linspace(0, 1, 6))
     ax.grid(axis="y", color="0.86", linewidth=0.3, zorder=0)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
@@ -1899,7 +1899,7 @@ def load_figure_s7_real_metrics(
     metrics: tuple[str, ...],
     metric_level: str = "PER_IMAGE",
     unet_size: str = "small",
-) -> _supp_pd.DataFrame:
+) -> pd.DataFrame:
     """S7: real manual ROIs. Image rows pool annotated tiles, not full images.
 
     Matching is on (source, annotator, tile), prior to image-level averaging.
@@ -1954,7 +1954,7 @@ def load_figure_s8_simulated_metrics(
     metric_level: str = "PER_IMAGE",
     unet_size: str = "small",
     seg_method: str = "inst_seg",
-) -> tuple[_supp_pd.DataFrame, _supp_pd.DataFrame]:
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     """S8: comparable final-instance metrics on simulator-stored /inst GT."""
     scope = _supplement_level(metric_level)
     path = (_SupplementPath(validation_results_dir) /
@@ -1971,9 +1971,9 @@ def load_figure_s8_simulated_metrics(
     df = _supplement_numeric(df, metrics, path.name)
     if df.empty:
         raise ValueError(f"No simulated UNet/Cellpose {scope} rows in {path}")
-    df["sample_idx"] = _supp_pd.to_numeric(df["sample_idx"], errors="raise").astype(int)
+    df["sample_idx"] = pd.to_numeric(df["sample_idx"], errors="raise").astype(int)
     if scope == "tile":
-        df["tile_idx"] = _supp_pd.to_numeric(df["tile_idx"], errors="raise").astype(int)
+        df["tile_idx"] = pd.to_numeric(df["tile_idx"], errors="raise").astype(int)
         df["image_id"] = df["sample_idx"].astype(str) + ":" + df["tile_idx"].astype(str)
     else:
         df["image_id"] = df["sample_idx"].astype(str)
@@ -1983,7 +1983,7 @@ def load_figure_s8_simulated_metrics(
     return df[["image_id", "algorithm", *metrics]].copy(), source
 
 
-def _supplement_single_setting(frame: _supp_pd.DataFrame, key: str):
+def _supplement_single_setting(frame: pd.DataFrame, key: str):
     if key not in frame.columns:
         raise KeyError(f"CPIJ CSV does not record Cellpose setting {key!r}")
     values = frame[key].dropna().unique().tolist()
@@ -1993,7 +1993,7 @@ def _supplement_single_setting(frame: _supp_pd.DataFrame, key: str):
 
 
 def segment_image_cellpose(
-    img: _supp_np.ndarray,
+    img: np.ndarray,
     *,
     use_gpu: bool,
     cellpose_model: str | None,
@@ -2002,7 +2002,7 @@ def segment_image_cellpose(
     flow_threshold: float,
     cellprob_threshold: float,
     expected_version: str | None = None,
-) -> _supp_np.ndarray:
+) -> np.ndarray:
     """Use the same Cellpose model/adapter as manual and simulated validation.
 
     Input is RGB HWC float in [0,1]. Returns the instance-label map only.
@@ -2010,8 +2010,8 @@ def segment_image_cellpose(
     from alloviewer.dev.validation.manual_segmentation_comparison import (
         _make_cellpose, _predict_cellpose,
     )
-    img = _supp_np.asarray(img, dtype=_supp_np.float32)
-    if img.ndim != 3 or img.shape[-1] != 3 or not _supp_np.isfinite(img).all():
+    img = np.asarray(img, dtype=np.float32)
+    if img.ndim != 3 or img.shape[-1] != 3 or not np.isfinite(img).all():
         raise ValueError("Cellpose needs finite RGB input [H,W,3]")
     if img.min() < 0 or img.max() > 1:
         raise ValueError("Cellpose input must be scaled to [0,1]")
@@ -2022,7 +2022,7 @@ def segment_image_cellpose(
         model, img, major=major, diameter=float(diameter), min_size=int(min_size),
         flow_threshold=float(flow_threshold), cellprob_threshold=float(cellprob_threshold),
     )
-    masks = _supp_np.asarray(masks, dtype=_supp_np.int32)
+    masks = np.asarray(masks, dtype=np.int32)
     if masks.shape != img.shape[:2] or (masks < 0).any():
         raise ValueError("Cellpose returned an invalid instance-label map")
     return masks
@@ -2031,14 +2031,14 @@ def segment_image_cellpose(
 def load_figure_s8_simulated_example(
     model_output_dir: str,
     h5_path: str,
-    source: _supp_pd.DataFrame,
+    source: pd.DataFrame,
     *,
     img_index: int = 12,
     tile_idx: int = 7,
     unet_size: str = "small",
     seg_method: str = "inst_seg",
     model_file: str | None = None,
-) -> dict[str, _supp_np.ndarray]:
+) -> dict[str, np.ndarray]:
     """Re-run the CPIJ full-image inference, then crop one representative tile.
 
     Ground truth: stored H5 /inst labels. UNet probability heads are stitched
@@ -2061,7 +2061,7 @@ def load_figure_s8_simulated_example(
     if seg_method != "inst_seg":
         raise ValueError("S8 example currently supports seg_method='inst_seg' only")
     _supplement_require(source, ["sample_idx", "method"], "S8 CPIJ CSV")
-    scored = set(_supp_pd.to_numeric(source["sample_idx"], errors="raise").astype(int))
+    scored = set(pd.to_numeric(source["sample_idx"], errors="raise").astype(int))
     if img_index not in scored:
         raise ValueError(f"img_index={img_index} is not among scored CPIJ samples")
 
@@ -2086,18 +2086,18 @@ def load_figure_s8_simulated_example(
         n_tiles = len(tile_metadata)
         if not (0 <= tile_idx < n_tiles):
             raise ValueError(f"tile_idx={tile_idx} outside 0..{n_tiles-1}")
-        tiles = inputs[0, :n_tiles].detach().cpu().numpy().astype(_supp_np.float32)
-        gt_tiles = extras["instance_labels"][0, :n_tiles].detach().cpu().numpy().astype(_supp_np.int32)
+        tiles = inputs[0, :n_tiles].detach().cpu().numpy().astype(np.float32)
+        gt_tiles = extras["instance_labels"][0, :n_tiles].detach().cpu().numpy().astype(np.int32)
         full_hw = _extract_full_hw(metadata, tile_metadata)
         ground_truth = stitch_instance_tiles(gt_tiles, tile_metadata, full_hw)
         rgb_full = _full_rgb_from_tiles(tiles, tile_metadata, full_hw)
 
         with torch.inference_mode():
             result = segmenter(tiles)
-        heads = _supp_np.stack(
+        heads = np.stack(
             [result["probs"][name] for name in ("cell", "bound", "center", "energy")],
             axis=1,
-        ).astype(_supp_np.float32)
+        ).astype(np.float32)
         full_heads = stitch_float_tiles_mean(heads, tile_metadata, full_hw)
         unet_full = _segment_full_probs(
             segmenter.inst_seg, *full_heads, cell_thr=validation_cfg.cell_thr,
@@ -2120,7 +2120,7 @@ def load_figure_s8_simulated_example(
             cellprob_threshold=float(_supplement_single_setting(cp_rows, "cellpose_cellprob_threshold")),
             expected_version=str(_supplement_single_setting(cp_rows, "cellpose_version")),
         )
-        if ground_truth.shape != full_hw or _supp_np.asarray(unet_full).shape != full_hw or cp_masks.shape != full_hw:
+        if ground_truth.shape != full_hw or np.asarray(unet_full).shape != full_hw or cp_masks.shape != full_hw:
             raise ValueError("GT/UNet/Cellpose reconstructed shapes do not agree")
 
         info = tile_metadata[tile_idx]
@@ -2128,7 +2128,7 @@ def load_figure_s8_simulated_example(
         h, w = (int(v) for v in info["tile_hw"])
         if h <= 0 or w <= 0 or y0 < 0 or x0 < 0 or y0+h > full_hw[0] or x0+w > full_hw[1]:
             raise ValueError("Invalid source tile bounds")
-        crop = _supp_np.s_[y0:y0+h, x0:x0+w]
+        crop = np.s_[y0:y0+h, x0:x0+w]
 
         # Read the original, unnormalized RGB tile directly from H5.
         # TiledH5Dataset normalizes images in __getitem__, but the
@@ -2136,17 +2136,17 @@ def load_figure_s8_simulated_example(
         import h5py
 
         with h5py.File(gt_path, "r") as hf:
-            raw_tile = _supp_np.asarray(
+            raw_tile = np.asarray(
                 hf["imgs"][img_index, tile_idx, :, :h, :w],
-                dtype=_supp_np.float32,
+                dtype=np.float32,
             )
 
         # Convert CHW -> HWC without changing any pixel values.
-        rgb_original = _supp_np.moveaxis(raw_tile, 0, -1)
+        rgb_original = np.moveaxis(raw_tile, 0, -1)
 
         if (
             rgb_original.shape != (h, w, 3)
-            or not _supp_np.isfinite(rgb_original).all()
+            or not np.isfinite(rgb_original).all()
             or rgb_original.min() < 0
             or rgb_original.max() > 1
         ):
@@ -2154,9 +2154,9 @@ def load_figure_s8_simulated_example(
 
         return {
             "image": rgb_original,
-            "gt": _supp_np.asarray(ground_truth[crop], dtype=_supp_np.int32),
-            "unet": _supp_np.asarray(unet_full[crop], dtype=_supp_np.int32),
-            "cellpose": _supp_np.asarray(cp_masks[crop], dtype=_supp_np.int32),
+            "gt": np.asarray(ground_truth[crop], dtype=np.int32),
+            "unet": np.asarray(unet_full[crop], dtype=np.int32),
+            "cellpose": np.asarray(cp_masks[crop], dtype=np.int32),
         }
     finally:
         dataset.close()
