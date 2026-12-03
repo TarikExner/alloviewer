@@ -451,5 +451,5 @@ def figure_S10_generation(
         summary_df=summary_df,
         plot_df=plot_df,
         figure_output_dir=figure_output_dir,
-        figure_name="Figure_S9",
+        figure_name="Figure_S10",
     )

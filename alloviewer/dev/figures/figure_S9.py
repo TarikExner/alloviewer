@@ -600,5 +600,5 @@ def figure_S9_generation(
         scatter_df=scatter_df,
         runtime_breakdown_df=runtime_breakdown_df,
         figure_output_dir=figure_output_dir,
-        figure_name="Figure_S8",
+        figure_name="Figure_S9",
     )
