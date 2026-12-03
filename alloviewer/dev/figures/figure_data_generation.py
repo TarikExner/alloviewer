@@ -31,9 +31,6 @@ import copy
 from pathlib import Path as _SupplementPath
 from typing import Any as _SupplementAny
 
-import numpy as _supp_np
-import pandas as _supp_pd
-
 
 SUPPLEMENT_METHODS = ("UNet", "Cellpose")
 
@@ -2163,4 +2160,401 @@ def load_figure_s8_simulated_example(
         del segmenter
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+
+
+_F4_SCORES = (1, 2, 4, 6, 8)
+_F4_KEY = ["site", "Folder", "well", "image_name"]
+_F4_DTT_RUNS = frozenset({"20260811_01_+DTT", "20260811_02_+DTT"})
+_F4_DUPLICATE_FRANKFURT_RUN = "RUN_063F11D2D1DD"
+_F4_ERROR_TYPES = ("FP", "FN", "FSG", "FSO")
+_F4_SUMMARY_COLUMNS = [
+    "image_name", "image_relative_path", "annotator", "annotation_status",
+    "error_count", "fp_count", "fn_count", "fsg_count", "fso_count",
+    "classification_error_count", "segmentation_error_count", "completed_at",
+]
+_F4_OUTPUT_NAME = "figure4_review_image_scores.csv"
+
+
+def _f4_score(percent):
+    """CDC raw score: <=10->1, <=20->2, <=50->4, <=80->6, >80->8."""
+    p = np.asarray(percent, dtype=float)
+    result = np.select(
+        (p <= 10, p <= 20, p <= 50, p <= 80), (1, 2, 4, 6), default=8
+    )
+    return int(result) if result.ndim == 0 else result
+
+
+def _f4_read_scoring(scores_csv, exclude_duplicate_frankfurt=True, exclude_berlin_dtt=True):
+    """One observation per image with three valid humans and raw UNet measures."""
+    src = Path(scores_csv)
+    if not src.is_file():
+        raise FileNotFoundError(src)
+    raw = pd.read_csv(src, dtype={k: str for k in _F4_KEY + ["Annotator"]}, low_memory=False)
+    required = set(_F4_KEY + ["Annotator", "score", "n_rois", "frac_pos"])
+    absent = required - set(raw.columns)
+    if absent:
+        raise ValueError(f"{src}: required columns missing: {sorted(absent)}")
+    raw["Annotator"] = raw["Annotator"].str.strip().str.lower()
+    for key in _F4_KEY:
+        raw[key] = raw[key].astype("string").str.strip()
+    raw = raw.loc[raw["site"].isin(["Frankfurt", "Berlin"])].copy()
+    if exclude_duplicate_frankfurt:
+        raw = raw.loc[~(raw.site.eq("Frankfurt") &
+                        raw.Folder.eq(_F4_DUPLICATE_FRANKFURT_RUN))].copy()
+    if exclude_berlin_dtt:
+        raw = raw.loc[~(raw.site.eq("Berlin") & raw.Folder.isin(_F4_DTT_RUNS))].copy()
+    raw["score"] = pd.to_numeric(raw["score"], errors="coerce")
+    raw["n_rois"] = pd.to_numeric(raw["n_rois"], errors="coerce")
+    raw["frac_pos"] = pd.to_numeric(raw["frac_pos"], errors="coerce")
+
+    records, issues = [], []
+    wanted = {"1", "2", "3", "unet"}
+    for key, block in raw.groupby(_F4_KEY, dropna=False, sort=False):
+        base = dict(zip(_F4_KEY, key))
+        block = block.loc[block["Annotator"].isin(wanted)]
+        observed, reason = {}, None
+        for name, group in block.groupby("Annotator", sort=False):
+            v = group["score"].dropna().unique()
+            if group["score"].isna().any() or len(v) != 1 or v[0] not in _F4_SCORES:
+                reason = f"missing_invalid_or_conflicting_{name}_score"
+                break
+            observed[name] = int(v[0])
+        if reason is None and set(observed) != wanted:
+            reason = "missing_human_or_unet"
+        if reason:
+            issues.append({**base, "reason": reason})
+            continue
+        unet = block.loc[block["Annotator"].eq("unet")]
+        if unet[["frac_pos", "n_rois"]].isna().any().any():
+            issues.append({**base, "reason": "missing_unet_counts"})
+            continue
+        count_set = unet[["frac_pos", "n_rois"]].drop_duplicates()
+        if len(count_set) != 1:
+            issues.append({**base, "reason": "conflicting_unet_counts"})
+            continue
+        fraction, total = [float(v) for v in count_set.iloc[0]]
+        positives = fraction * total / 100
+        if (not np.isfinite(total) or total < 1 or
+            not np.isclose(total, round(total)) or
+            not np.isfinite(fraction) or not 0 <= fraction <= 100 or
+            not np.isclose(positives, round(positives), atol=1e-5) or
+            _f4_score(fraction) != observed["unet"]):
+            issues.append({**base, "reason": "unet_fraction_count_score_inconsistent"})
+            continue
+        human = [observed[str(i)] for i in (1, 2, 3)]
+        majority = sorted(human)[1]
+        distinct = len(set(human))
+        pattern = "3:0" if distinct == 1 else "2:1" if distinct == 2 else "1:1:1"
+        records.append({**base,
+            "human_1": human[0], "human_2": human[1], "human_3": human[2],
+            "median_human": majority, "human_pattern": pattern,
+            "unet_score": observed["unet"],
+            "n_rois": int(round(total)), "n_positive": int(round(positives)),
+            "frac_pos": fraction,
+            "unet_differs_median": observed["unet"] != majority,
+            "unet_matches_any_human": observed["unet"] in human,
+            "unet_differs_all_humans": observed["unet"] not in human,
+            "overlay_name": f"{base['Folder']}__{base['well']}__{Path(str(base['image_name'])).stem}__annotated.tif",
+        })
+    if not records:
+        raise ValueError("No valid complete scoring images remain")
+    data = pd.DataFrame(records).sort_values(_F4_KEY).reset_index(drop=True)
+    issues_df = pd.DataFrame(issues, columns=_F4_KEY + ["reason"])
+    print("Eligible images:", data.groupby("site").size().to_dict(),
+          "| skipped scoring rows:", len(issues_df))
+    return data, issues_df
+
+
+def _f4_discover_reviews(review_root, review_folders=None):
+    if review_folders is None:
+        root = Path(review_root)
+        candidates = sorted(root.glob("AlloViewer_FP_FN_FSG_FSO_review_*/AlloViewer_FP_FN_FSG_FSO_review"))
+        if not candidates:
+            candidates = sorted(root.glob("**/AlloViewer_FP_FN_FSG_FSO_review"))
+        folders = {}
+        for path in candidates:
+            name = path.parent.name.upper()
+            if "BER" in name:
+                site = "Berlin"
+            elif "FRA" in name or "FFM" in name:
+                site = "Frankfurt"
+            else:
+                warnings.warn(f"Cannot determine center for review folder: {path}")
+                continue
+            folders.setdefault(site, []).append(path)
+    else:
+        folders = {site: [Path(x) for x in paths] for site, paths in review_folders.items()}
+    if not any(folders.values()):
+        raise FileNotFoundError(f"No macro review folders found in {review_root}")
+    return folders
+
+
+def _f4_read_one_review(folder, site):
+    """Read completed image summaries, plus cell-level CSV for consistency checks."""
+    folder = Path(folder)
+    summary_path = folder / "combined_image_summary.csv"
+    if summary_path.is_file():
+        summaries = pd.read_csv(summary_path, low_memory=False)
+    else:
+        files = sorted((folder / "per_image_summary").glob("*.csv"))
+        if not files:
+            warnings.warn(f"No image summaries at {folder}; skipped")
+            return pd.DataFrame(), pd.DataFrame()
+        summaries = pd.concat([pd.read_csv(f) for f in files], ignore_index=True)
+    absent = set(_F4_SUMMARY_COLUMNS) - set(summaries.columns)
+    if absent:
+        raise ValueError(f"{folder}: summary lacks {sorted(absent)}")
+    summaries = summaries.loc[summaries.annotation_status.astype(str).str.lower().eq("complete")].copy()
+    if summaries.empty:
+        warnings.warn(f"No completed image summaries: {folder}")
+        return pd.DataFrame(), pd.DataFrame()
+    summaries["site"] = site
+    summaries["review_folder"] = str(folder)
+    for col in ("fp_count", "fn_count", "fsg_count", "fso_count", "error_count"):
+        summaries[col] = pd.to_numeric(summaries[col], errors="coerce")
+        if summaries[col].isna().any() or (summaries[col] < 0).any() or not (summaries[col] % 1 == 0).all():
+            raise ValueError(f"{folder}: invalid {col} in completed macro summary")
+        summaries[col] = summaries[col].astype(int)
+    counted = summaries[["fp_count", "fn_count", "fsg_count", "fso_count"]].sum(axis=1)
+    if not (counted == summaries["error_count"]).all():
+        raise ValueError(f"{folder}: sum of FP/FN/FSG/FSO disagrees with error_count")
+    if summaries.duplicated(["image_name"]).any():
+        raise ValueError(f"{folder}: duplicate completed image_name in macro summaries")
+    # The per-cell file has no records for zero-error images. Summaries are authoritative.
+    error_path = folder / "combined_fp_fn_fsg_fso_errors.csv"
+    if error_path.is_file():
+        cells = pd.read_csv(error_path, low_memory=False)
+    else:
+        csvs = sorted((folder / "per_image_csv").glob("*.csv"))
+        cells = pd.concat([pd.read_csv(f) for f in csvs], ignore_index=True) if csvs else pd.DataFrame()
+    if not cells.empty:
+        for col in ("image_name", "error_id", "error_type"):
+            if col not in cells.columns:
+                raise ValueError(f"{folder}: cell CSV lacks {col}")
+        cells["site"] = site
+        cells["review_folder"] = str(folder)
+        if not cells.error_type.isin(_F4_ERROR_TYPES).all():
+            raise ValueError(f"{folder}: unrecognized macro error type")
+        if cells.duplicated(["image_name", "error_id"]).any():
+            raise ValueError(f"{folder}: duplicate cell error IDs")
+    # Validate that cell records exactly match the counts in the per-image summaries.
+    if cells.empty:
+        if summaries.error_count.sum() > 0:
+            raise ValueError(f"{folder}: summaries contain errors but cell CSV is missing/empty")
+    else:
+        by_image = cells.groupby(["image_name", "error_type"], dropna=False).size().unstack(fill_value=0)
+        for code, col in zip(_F4_ERROR_TYPES, ("fp_count", "fn_count", "fsg_count", "fso_count")):
+            expected = summaries.set_index("image_name")[col]
+            got = by_image[code] if code in by_image else pd.Series(dtype=int)
+            if not (expected == got.reindex(expected.index, fill_value=0)).all():
+                raise ValueError(f"{folder}: {col} differs from individual macro annotations")
+        if not cells.image_name.isin(summaries.image_name).all():
+            raise ValueError(f"{folder}: errors without completed image summaries")
+    return summaries, cells
+
+
+def _f4_apply_corrections(data):
+    """FP/FN relabel current ROIs; FSG/FSO add independent missing cell objects.
+
+    AlloViewer raw scoring denominator is n_rois, evidenced by exact recovery
+    of integer n_positive from frac_pos*n_rois/100. Ignored uncertain objects
+    are not reclassified. This does NOT recompute control-adjusted scores.
+    """
+    out = data.copy()
+    for col in ("fp_count", "fn_count", "fsg_count", "fso_count"):
+        out[col] = out[col].fillna(0).astype(int)
+    out["n_rois_corrected"] = out.n_rois + out.fsg_count + out.fso_count
+    out["n_positive_corrected"] = (
+        out.n_positive - out.fp_count + out.fn_count + out.fso_count
+    )
+    invalid = ((out.fp_count > out.n_positive) |
+               (out.fn_count > out.n_rois - out.n_positive) |
+               (out.n_positive_corrected < 0) |
+               (out.n_positive_corrected > out.n_rois_corrected))
+    out["correction_valid"] = ~invalid
+    out["correction_issue"] = np.where(invalid, "inconsistent_FP_FN_counts", "")
+    out["corrected_frac_pos"] = np.where(
+        ~invalid, 100 * out.n_positive_corrected / out.n_rois_corrected, np.nan,
+    )
+    out["corrected_unet_score"] = pd.Series(np.nan, index=out.index, dtype="Float64")
+    if (~invalid).any():
+        out.loc[~invalid, "corrected_unet_score"] = _f4_score(out.loc[~invalid, "corrected_frac_pos"])
+    out["same_exact_score"] = out.unet_score.eq(out.corrected_unet_score)
+    out["original_positive_call"] = out.unet_score.ge(4)
+    out["corrected_positive_call"] = out.corrected_unet_score.ge(4)
+    out["same_binary_call"] = out.original_positive_call.eq(out.corrected_positive_call)
+    out["corrected_matches_human_median"] = out.corrected_unet_score.eq(out.median_human)
+    out["n_manually_marked_errors"] = out[["fp_count","fn_count","fsg_count","fso_count"]].sum(axis=1)
+    return out
+
+
+
+def _f4_verify_pipeline_counts(reviewed, review_root, output_dir):
+    """Optional QA: confirm the re-exported pipeline agrees with scoring CSV.
+
+    If the export manifest is not available, mark counts unverified rather
+    than pretending the re-export matches the original run.
+    """
+    reviewed = reviewed.copy()
+    reviewed["pipeline_manifest_present"] = False
+    reviewed["pipeline_count_consistent"] = pd.Series(pd.NA, index=reviewed.index, dtype="boolean")
+    reviewed["manifest_n_positive"] = np.nan
+    reviewed["manifest_n_cells"] = np.nan
+    path = Path(review_root) / "disagreement_image_manifest.csv"
+    if not path.is_file():
+        warnings.warn(
+            f"No UNet image manifest at {path}; original vs reviewed outline counts cannot be verified"
+        )
+        return reviewed
+    manifest = pd.read_csv(path, low_memory=False)
+    needed = {"center", "Folder", "well", "image_name", "n_positive", "n_cells"}
+    if not needed.issubset(manifest.columns):
+        warnings.warn(f"{path}: missing required count columns; cannot verify pipeline count match")
+        return reviewed
+    manifest = manifest.rename(columns={"center": "site", "n_positive": "manifest_n_positive", "n_cells": "manifest_n_cells"})
+    keys = ["site", "Folder", "well", "image_name"]
+    if manifest.duplicated(keys).any():
+        warnings.warn(f"{path}: duplicated images in manifest; cannot verify pipeline count match")
+        return reviewed
+    for col in keys:
+        manifest[col] = manifest[col].astype(str)
+    matches = reviewed[keys].merge(manifest[keys + ["manifest_n_positive", "manifest_n_cells"]],
+                                  on=keys, how="left", validate="one_to_one", sort=False)
+    if len(matches) != len(reviewed):
+        raise RuntimeError("Manifest merge unexpectedly changed row count")
+    matches.index = reviewed.index
+    for field in ("manifest_n_positive", "manifest_n_cells"):
+        reviewed[field] = pd.to_numeric(matches[field], errors="coerce")
+    available = reviewed[["manifest_n_positive", "manifest_n_cells"]].notna().all(axis=1)
+    consistent = available & reviewed.n_positive.eq(reviewed.manifest_n_positive) & reviewed.n_rois.eq(reviewed.manifest_n_cells)
+    reviewed["pipeline_manifest_present"] = available
+    reviewed.loc[available, "pipeline_count_consistent"] = consistent.loc[available].to_numpy(dtype=bool)
+    if (available & ~consistent).any():
+        bad = reviewed.loc[available & ~consistent, keys + ["n_positive", "n_rois", "manifest_n_positive", "manifest_n_cells"]]
+        bad.to_csv(Path(output_dir) / "figure4_pipeline_reproduction_mismatches.csv", index=False)
+        warnings.warn(f"{len(bad)} re-exported images differ from scoring CSV counts; excluded")
+        reviewed.loc[available & ~consistent, "correction_valid"] = False
+        reviewed.loc[available & ~consistent, "correction_issue"] = "pipeline_reproduction_mismatch"
+    if (~available).any():
+        warnings.warn(f"{int((~available).sum())} reviewed images not found in pipeline manifest; count check unavailable")
+    return reviewed
+
+def prepare_figure4_review_data(
+    scores_csv: str | Path = "./results/readout_scores_with_unet.csv",
+    review_root: str | Path = "./unet_median_disagreement_review",
+    output_dir: str | Path = "./results",
+    *,
+    review_folders: dict | None = None,
+    exclude_duplicate_frankfurt: bool = True,
+    exclude_berlin_dtt: bool = True,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Prepare two csv tables for Figure 4 and review audit diagnostics.
+
+    Returns (all_eligible_scoring_images, matched_completed_reviews).
+    Uses ONLY completed macro summaries. Missing/unmatched reviews are logged,
+    never used as evidence for unchanged or changed corrected scores.
+    """
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    scoring, issues = _f4_read_scoring(scores_csv,
+        exclude_duplicate_frankfurt=exclude_duplicate_frankfurt,
+        exclude_berlin_dtt=exclude_berlin_dtt)
+    scoring.to_csv(out_dir / "figure4_all_scoring_images.csv", index=False)
+    issues.to_csv(out_dir / "figure4_scoring_issues.csv", index=False)
+    folders = _f4_discover_reviews(review_root, review_folders)
+    summary_chunks, error_chunks = [], []
+    for site, review_paths in folders.items():
+        for review_path in review_paths:
+            summary, errors = _f4_read_one_review(review_path, site)
+            if not summary.empty:
+                summary_chunks.append(summary)
+            if not errors.empty:
+                error_chunks.append(errors)
+    if not summary_chunks:
+        raise ValueError("No completed review summaries found")
+    reviews = pd.concat(summary_chunks, ignore_index=True)
+    errors = pd.concat(error_chunks, ignore_index=True) if error_chunks else pd.DataFrame()
+    errors.to_csv(out_dir / "figure4_all_marked_cell_errors.csv", index=False)
+    reviews["overlay_name"] = reviews.image_name.astype(str)
+    # Match exact expected export name by center; do not strip source folders or
+    # match only on well, since filenames repeat in different experiments.
+    for frame in (scoring, reviews):
+        frame["overlay_key"] = frame.overlay_name.str.casefold()
+    if reviews.duplicated(["site", "overlay_key"]).any():
+        dup = reviews.loc[reviews.duplicated(["site","overlay_key"],keep=False),
+                          ["site","overlay_name","review_folder"]]
+        dup.to_csv(out_dir / "figure4_duplicate_macro_reviews.csv", index=False)
+        raise ValueError("Same image reviewed more than once; see figure4_duplicate_macro_reviews.csv")
+    matched = scoring.merge(
+        reviews.drop(columns=["overlay_name"]), on=["site", "overlay_key"], how="left",
+        indicator="review_merge", validate="one_to_one",
+    )
+    missed = matched.loc[matched.unet_differs_median & matched.review_merge.ne("both")].copy()
+    missed.to_csv(out_dir / "figure4_unreviewed_disagreements.csv", index=False)
+    unexpected = reviews.merge(scoring[["site", "overlay_key"]],
+        on=["site", "overlay_key"], how="left", indicator=True)
+    unexpected = unexpected.loc[unexpected._merge.ne("both")].copy()
+    unexpected.to_csv(out_dir / "figure4_unmatched_macro_reviews.csv", index=False)
+    if len(unexpected):
+        warnings.warn(f"{len(unexpected)} macro summaries cannot match an eligible score image")
+    if len(missed):
+        warnings.warn(f"{len(missed)} UNet/median disagreement images have no completed macro review")
+    # Avoid pretending the non-disagreement cohort was independently corrected.
+    reviewed = matched.loc[matched.review_merge.eq("both") & matched.unet_differs_median].copy()
+    excluded_equal = int((matched.review_merge.eq("both") & ~matched.unet_differs_median).sum())
+    if excluded_equal:
+        warnings.warn(f"{excluded_equal} already-concordant images were reviewed; not included in disagreement-only correction matrix")
+    reviewed = _f4_apply_corrections(reviewed)
+    reviewed = _f4_verify_pipeline_counts(reviewed, review_root, out_dir)
+    invalid = reviewed.loc[~reviewed.correction_valid].copy()
+    invalid.to_csv(out_dir / "figure4_invalid_corrections.csv", index=False)
+    if len(invalid):
+        warnings.warn(f"{len(invalid)} reviews have inconsistent counts; excluded from corrected score panel")
+    reviewed.to_csv(out_dir / _F4_OUTPUT_NAME, index=False)
+    overview, transitions, binary_transitions = [], [], []
+    for site in ("Frankfurt", "Berlin"):
+        group = scoring.loc[scoring.site.eq(site)]
+        selected = reviewed.loc[reviewed.site.eq(site)]
+        good = selected.loc[selected.correction_valid]
+        total_disagree = int(group.unet_differs_median.sum())
+        overview.append({
+            "site": site, "n_scored_images": len(group),
+            "n_unet_median_disagree": total_disagree,
+            "n_reviewed_completed": len(selected),
+            "n_reviewed_valid": len(good),
+            "n_disagreements_without_valid_review": total_disagree - len(good),
+            "n_exact_score_unchanged": int(good.same_exact_score.sum()),
+            "n_exact_score_changed": int((~good.same_exact_score).sum()),
+            "n_binary_call_unchanged": int(good.same_binary_call.sum()),
+            "n_binary_call_changed": int((~good.same_binary_call).sum()),
+            "n_corrected_matches_human_median": int(good.corrected_matches_human_median.sum()),
+            "n_FP": int(good.fp_count.sum()), "n_FN": int(good.fn_count.sum()),
+            "n_FSG": int(good.fsg_count.sum()), "n_FSO": int(good.fso_count.sum()),
+        })
+        if len(good):
+            ordinal = pd.crosstab(good.unet_score, good.corrected_unet_score).reindex(
+                index=_F4_SCORES, columns=_F4_SCORES, fill_value=0)
+            for initial in _F4_SCORES:
+                for corrected in _F4_SCORES:
+                    transitions.append({"site": site, "original_score": initial,
+                                        "corrected_score": corrected,
+                                        "n_images": int(ordinal.loc[initial, corrected])})
+            calls = pd.crosstab(good.original_positive_call,
+                                    good.corrected_positive_call).reindex(
+                index=[False, True], columns=[False, True], fill_value=0)
+            for initial in (False, True):
+                for corrected in (False, True):
+                    binary_transitions.append({"site": site, "original_positive": initial,
+                                               "corrected_positive": corrected,
+                                               "n_images": int(calls.loc[initial, corrected])})
+    pd.DataFrame(overview).to_csv(out_dir / "figure4_review_summary.csv", index=False)
+    pd.DataFrame(transitions).to_csv(out_dir / "figure4_ordinal_score_transitions.csv", index=False)
+    pd.DataFrame(binary_transitions).to_csv(out_dir / "figure4_binary_call_transitions.csv", index=False)
+    print("Review summary (completed, valid cases only):")
+    print(pd.DataFrame(overview)[[
+        "site", "n_scored_images", "n_unet_median_disagree", "n_reviewed_valid",
+        "n_exact_score_changed", "n_binary_call_changed",
+    ]].to_string(index=False))
+    return scoring, reviewed
 
