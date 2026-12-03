@@ -850,7 +850,7 @@ def _generate_subfigure_c(
     fig_sgs = gs.subgridspec(
         1, 3, width_ratios=[1, 1, 2], wspace=0.05,
     )
-    centers = [("Ulm", "Center 1"), ("Frankfurt", "Center 2")]
+    centers = [("Ulm", "Center 3"), ("Frankfurt", "Center 1")]
     left_ax = None
 
     for i, (dataset, title) in enumerate(centers):
