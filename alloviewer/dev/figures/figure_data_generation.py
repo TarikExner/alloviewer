@@ -2490,8 +2490,11 @@ def prepare_figure4_review_data(
         dup.to_csv(out_dir / "figure4_duplicate_macro_reviews.csv", index=False)
         raise ValueError("Same image reviewed more than once; see figure4_duplicate_macro_reviews.csv")
     matched = scoring.merge(
-        reviews.drop(columns=["overlay_name"]), on=["site", "overlay_key"], how="left",
-        indicator="review_merge", validate="one_to_one",
+        reviews.drop(columns=["overlay_name", "image_name"]),
+        on=["site", "overlay_key"],
+        how="left",
+        indicator="review_merge",
+        validate="one_to_one",
     )
     missed = matched.loc[matched.unet_differs_median & matched.review_merge.ne("both")].copy()
     missed.to_csv(out_dir / "figure4_unreviewed_disagreements.csv", index=False)
