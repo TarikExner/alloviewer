@@ -948,7 +948,7 @@ def _generate_subfigure_c(
             n = int(summary["n_samples_evaluable"])
             n_missing = int(summary["n_samples_missing_ratio"])
             heat_ax.set_title(
-                f"≥{cutoff}, n={n}" + (f" ({n_missing} missing)" if n_missing else ""),
+                f"≥{cutoff}, n={n}",
                 fontsize=max(cfg.AXIS_LABEL_SIZE - 1, 6), pad=2,
             )
 
@@ -971,7 +971,7 @@ def _generate_main_figure(
         ncols=1,
         nrows=3,
         figure=fig,
-        height_ratios=[1.1, 1.6, 1.45],
+        height_ratios=[0.9, 1.6, 1.45],
     )
 
     a_coords = gs[0, 0]
