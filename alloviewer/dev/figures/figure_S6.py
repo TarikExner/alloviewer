@@ -1,6 +1,7 @@
 import os
 import pandas as pd
 import numpy as np
+import h5py
 from matplotlib import pyplot as plt
 from matplotlib.gridspec import GridSpec, SubplotSpec
 
@@ -25,6 +26,33 @@ from alloviewer.image_analysis.config import UNET_CONFIG
 from . import figure_config as cfg
 from . import figure_utils as utils
 
+def _load_original_rgb(h5_path: str, index: int, tile_idx: int) -> np.ndarray:
+    """Load the original simulated RGB tile without intensity modification."""
+
+    with h5py.File(h5_path, "r") as h5:
+        raw = np.asarray(h5["imgs"][index])
+
+    # Select tile if the stored sample contains multiple tiles.
+    if raw.ndim == 4:
+        raw = raw[tile_idx]
+
+    # Convert CHW -> HWC without changing the RGB values.
+    if raw.ndim != 3:
+        raise ValueError(f"Unexpected image shape: {raw.shape}")
+
+    if raw.shape[0] == 3:
+        raw = np.moveaxis(raw, 0, -1)
+    elif raw.shape[-1] != 3:
+        raise ValueError(f"Expected RGB image, got {raw.shape}")
+
+    rgb = raw.astype(np.float32, copy=False)
+
+    if not np.isfinite(rgb).all() or rgb.min() < 0 or rgb.max() > 1:
+        raise ValueError(
+            f"Unexpected RGB range: [{rgb.min()}, {rgb.max()}]"
+        )
+
+    return rgb
 
 def _generate_main_figure(
     data: pd.DataFrame,
@@ -231,6 +259,11 @@ def figure_S6_generation(
         target_resize_to=None,
         return_channel_last=True,
     )
+    rgb_original = _load_original_rgb(
+        h5_path=h5_path,
+        index=19,
+        tile_idx=6,
+    )
 
     unet_base_config = UNET_CONFIG
     segmenter_class = SegmenterUNet
@@ -248,7 +281,7 @@ def figure_S6_generation(
         figure_output_dir=figure_output_dir,
         figure_name="Figure_S6",
         data=data,
-        img=rgb,
+        img=rgb_original,
         tgts=tgts,
-        preds=preds
+        preds=preds,
     )
