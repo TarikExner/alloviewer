@@ -35,7 +35,7 @@ from collections import Counter
 import warnings
 
 
-SUPPLEMENT_METHODS = ("UNet", "Cellpose")
+SUPPLEMENT_METHODS = ("UNet", "CellPose-SAM")
 
 SIMULATION_IMAGE_SIZE = 512
 SIMULATION_TILE_SIZE = 128
