@@ -35,7 +35,7 @@ from collections import Counter
 import warnings
 
 
-SUPPLEMENT_METHODS = ("UNet", "CellPose-SAM")
+SUPPLEMENT_METHODS = ("UNet", "Cellpose")
 
 SIMULATION_IMAGE_SIZE = 512
 SIMULATION_TILE_SIZE = 128
@@ -1881,7 +1881,15 @@ def plot_segmentation_supplement_metric(
     )
     counts = paired.groupby("algorithm").size()
     ax.set_xticks(range(len(methods)))
-    ax.set_xticklabels([f"{method}\n(n={counts[method]:,})" for method in methods])
+    display_names = {
+        "UNet": "UNet",
+        "Cellpose": "CellPose-SAM",
+    }
+
+    ax.set_xticklabels([
+        f"{display_names.get(method, method)}\n(n={counts[method]:,})"
+        for method in methods
+    ])
     ax.set_xlabel("")
     ax.set_ylabel("")
     ax.set_title(title, fontsize=_supp_cfg.TITLE_SIZE)
