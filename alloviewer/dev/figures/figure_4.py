@@ -286,14 +286,14 @@ def _draw_center_row(
     if site_scores.empty:
         raise ValueError(f"No scoring data available for {site}")
 
-    center = "Center 1" if site == "Frankfurt" else "Center 2"
+    center = "Transplant center 1" if site == "Frankfurt" else "Transplant center 2"
 
     # Panel 1: score matrix
     _plot_score_matrix(
         axes[0],
         site_scores["median_human"],
         site_scores["unet_score"],
-        title=(f"AlloViewer vs. human\n(n={len(site_scores):,}); {center}"),
+        title=(f"AlloViewer vs. human\n(n={len(site_scores):,})\n{center}"),
         xlabel="AlloViewer raw score",
         ylabel="Median human score",
     )
@@ -364,7 +364,7 @@ def _generate_main_figure(
         ax.axis("off")
         utils.figure_label(ax, subfigure_label, x=-0.1)
 
-        fig_sgs = gs.subgridspec(2, 2, wspace=0.54, hspace=0.45)
+        fig_sgs = gs.subgridspec(2, 2, wspace=0.54, hspace=0.65)
 
         neg_wells = plate.get("negative")
         pos_wells = plate.get("positive")
@@ -402,8 +402,16 @@ def _generate_main_figure(
             ax=ax_scatter_neg,
             **cfg.SCATTER_KWARGS,
         )
-        ax_scatter_neg.set_xlabel("Mean red intensity", fontsize=cfg.AXIS_LABEL_SIZE)
-        ax_scatter_neg.set_ylabel("Mean green intensity", fontsize=cfg.AXIS_LABEL_SIZE)
+        ax_scatter_neg.set_xlabel(
+            "Mean red intensity",
+            fontsize=cfg.AXIS_LABEL_SIZE,
+            labelpad=2.0
+        )
+        ax_scatter_neg.set_ylabel(
+            "Mean green intensity",
+            fontsize=cfg.AXIS_LABEL_SIZE,
+            labelpad=2.0
+        )
         ax_scatter_neg.set_title("Negative control RG", fontsize=cfg.TITLE_SIZE)
         utils.adjust_fontsize_ticklabels(ax_scatter_neg, cfg.AXIS_LABEL_SIZE)
         ax_scatter_neg.set_xlim(-0.1, 1.1)
@@ -423,8 +431,16 @@ def _generate_main_figure(
             ax=ax_scatter_pos,
             **cfg.SCATTER_KWARGS,
         )
-        ax_scatter_pos.set_xlabel("Mean red intensity", fontsize=cfg.AXIS_LABEL_SIZE)
-        ax_scatter_pos.set_ylabel("Mean green intensity", fontsize=cfg.AXIS_LABEL_SIZE)
+        ax_scatter_pos.set_xlabel(
+            "Mean red intensity",
+            fontsize=cfg.AXIS_LABEL_SIZE,
+            labelpad=2.0
+        )
+        ax_scatter_pos.set_ylabel(
+            "Mean green intensity",
+            fontsize=cfg.AXIS_LABEL_SIZE,
+            labelpad=2.0
+        )
         ax_scatter_pos.set_title("Positive control RG", fontsize=cfg.TITLE_SIZE)
         utils.adjust_fontsize_ticklabels(ax_scatter_pos, cfg.AXIS_LABEL_SIZE)
         ax_scatter_pos.set_xlim(-0.1, 1.1)
@@ -439,7 +455,7 @@ def _generate_main_figure(
         ax.axis("off")
         utils.figure_label(ax, subfigure_label, x=-0.1)
 
-        fig_sgs = gs.subgridspec(2, 2, wspace=0.54, hspace=0.45)
+        fig_sgs = gs.subgridspec(2, 2, wspace=0.54, hspace=0.65)
 
         well_id_c4 = "C4"
         if well_id_c4 not in plate.wells:
@@ -493,8 +509,16 @@ def _generate_main_figure(
                 **cfg.SCATTER_KWARGS,
             )
 
-            ax_sc.set_xlabel("Mean red intensity", fontsize=cfg.AXIS_LABEL_SIZE)
-            ax_sc.set_ylabel("Mean green intensity", fontsize=cfg.AXIS_LABEL_SIZE)
+            ax_sc.set_xlabel(
+                "Mean red intensity",
+                fontsize=cfg.AXIS_LABEL_SIZE,
+                labelpad=2.0
+            )
+            ax_sc.set_ylabel(
+                "Mean green intensity",
+                fontsize=cfg.AXIS_LABEL_SIZE,
+                labelpad=2.0
+            )
             ax_sc.set_title(calib, fontsize=cfg.TITLE_SIZE)
             utils.adjust_fontsize_ticklabels(ax_sc, cfg.AXIS_LABEL_SIZE)
 

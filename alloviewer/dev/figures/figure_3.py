@@ -646,10 +646,6 @@ def prepare_instance_segmentation_panel_data(
     }
 
 
-# ---- Figure 3 C–E: consistent, instance-derived evaluation metrics ------------
-# The two supported evaluation scopes are controlled by ONE parameter. The
-# validation scenes have incomplete tiling, so "PER_IMAGE" in panel C means the
-# average of its recorded tile scores, NOT a reconstructed full-image score.
 METRIC_LEVELS = ("PER_IMAGE", "PER_TILE")
 PRIMARY_METRIC = "F1_center_4px"
 REAL_METRICS = (
@@ -991,14 +987,14 @@ def _generate_main_figure(
 
         img_disp_with_scale_bar = _add_scale_bar_to_image(img_disp)
 
-        show_panel(axes_a[0, 0], img_disp_with_scale_bar, "original")
-        show_panel(axes_a[0, 1], steps["p_cell"], "cell prob. $p_{cell}$", cmap="viridis")
-        show_panel(axes_a[0, 2], steps["mask"], "hysteresis mask", cmap="gray")
-        show_panel(axes_a[0, 3], steps["dist_s"], "distance", cmap="magma")
+        show_panel(axes_a[0, 0], img_disp_with_scale_bar, "Original")
+        show_panel(axes_a[0, 1], steps["p_cell"], "Cell prob. $p_{cell}$", cmap="viridis")
+        show_panel(axes_a[0, 2], steps["mask"], "Hysteresis mask", cmap="gray")
+        show_panel(axes_a[0, 3], steps["dist_s"], "Distance", cmap="magma")
 
-        show_panel(axes_a[1, 0], steps["p_bound"], "boundary prob.", cmap="viridis")
-        show_panel(axes_a[1, 1], steps["elevation"], "elevation map", cmap="magma")
-        show_panel(axes_a[1, 2], steps["markers"], "markers", cmap="jet")
+        show_panel(axes_a[1, 0], steps["p_bound"], "Boundary prob.", cmap="viridis")
+        show_panel(axes_a[1, 1], steps["elevation"], "Elevation map", cmap="magma")
+        show_panel(axes_a[1, 2], steps["markers"], "Markers", cmap="jet")
 
         axes_a[1, 3].imshow(img_disp, cmap="gray", interpolation="nearest")
         axes_a[1, 3].imshow(
@@ -1006,7 +1002,7 @@ def _generate_main_figure(
             alpha=0.7,
             interpolation="nearest",
         )
-        axes_a[1, 3].set_title("instances", fontsize=cfg.TITLE_SIZE)
+        axes_a[1, 3].set_title("Instances", fontsize=cfg.TITLE_SIZE)
         axes_a[1, 3].set_xticks([])
         axes_a[1, 3].set_yticks([])
 
@@ -1024,11 +1020,11 @@ def _generate_main_figure(
 
         img_disp_with_scale_bar = _add_scale_bar_to_image(img_disp)
 
-        show_panel(axes_b[0], img_disp_with_scale_bar, "original")
+        show_panel(axes_b[0], img_disp_with_scale_bar, "Original")
 
         axes_b[1].imshow(inst_baseline_rgb)
         axes_b[1].set_title(
-            "conventional mask segmentation",
+            "Conventional mask segmentation",
             fontsize=cfg.TITLE_SIZE,
         )
         axes_b[1].set_xticks([])
@@ -1036,7 +1032,7 @@ def _generate_main_figure(
 
         axes_b[2].imshow(inst_instance_segmenter_rgb)
         axes_b[2].set_title(
-            "instanceSegmenter mask segmentation",
+            "InstanceSegmenter mask segmentation",
             fontsize=cfg.TITLE_SIZE,
         )
         axes_b[2].set_xticks([])
@@ -1069,7 +1065,7 @@ def _generate_main_figure(
         paired = _paired_metric_frame(unet_on_human, PRIMARY_METRIC, ("UNet", "Cellpose"))
         _plot_metric_boxstrip(
             plot_ax, paired, PRIMARY_METRIC, ("UNet", "Cellpose"),
-            "algorithm performance\non human annotated real images", "Center F1 (4 px)",
+            "Algorithm performance\non human annotated real images", "Center F1 (4 px)",
         )
 
     def generate_subfigure_e(
@@ -1085,7 +1081,7 @@ def _generate_main_figure(
         paired = _paired_metric_frame(imagej_on_sim, PRIMARY_METRIC, methods)
         _plot_metric_boxstrip(
             plot_ax, paired, PRIMARY_METRIC, methods,
-            "algorithm performance\nonvariable simulated images", "Center F1 (4 px)",
+            "Algorithm performance\non variable simulated images", "Center F1 (4 px)",
         )
 
     def generate_subfigure_f(

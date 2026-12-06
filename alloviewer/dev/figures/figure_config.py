@@ -32,12 +32,12 @@ TWO_COL_LEGEND = {
 }
 
 PHONE_DICT = {
-    "iPhone": "Smartphone\nBrand 2",
-    "GooglePixel": "Smartphone\nBrand 1",
-    "Microscope": "Color Camera\n",
-    "Monochrome": "Monochrome Camera\n",
-    "Generic": "Generic\n",
-    "Simulated": "Simulated\n"
+    "iPhone": "Smartphone Brand 2",
+    "GooglePixel": "Smartphone Brand 1",
+    "Microscope": "Color Camera",
+    "Monochrome": "Monochrome Camera",
+    "Generic": "Generic",
+    "Simulated": "Simulated"
 }
 
 STRIPPLOT_PARAMS = {"linewidth": 0.5, "dodge": True, "s": 2}
