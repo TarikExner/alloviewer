@@ -520,44 +520,77 @@ def build_table(cfg: Settings) -> tuple[list[dict[str, Any]], dict[str, Any]]:
 
 
 def _export_excel(rows: list[dict[str, Any]], target: Path) -> None:
-    """One-sheet supplementary table, suitable for copying into Word."""
-    from artifact_tool import Workbook, SpreadsheetFile
-    wb = Workbook.create()
-    ws = wb.worksheets.add("Supplementary Table S1")
+    """Export one Word-friendly worksheet with openpyxl (no artifact_tool)."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Supplementary Table S1"
+    ws.sheet_view.showGridLines = False
+
     ws.merge_cells("A1:H1")
-    ws.get_range("A1").values = [["Supplementary Table S1 | AlloViewer development and validation datasets"]]
-    ws.get_range("A1:H1").format = {
-        "fill": "#16324F", "font": {"bold": True, "color": "#FFFFFF", "size": 13},
-        "row_height": 30, "vertical_alignment": "center",
-    }
+    ws["A1"] = "Supplementary Table S1 | AlloViewer development and validation datasets"
+    ws["A1"].fill = PatternFill("solid", fgColor="16324F")
+    ws["A1"].font = Font(name="Aptos", size=13, bold=True, color="FFFFFF")
+    ws["A1"].alignment = Alignment(vertical="center", indent=1)
+    ws.row_dimensions[1].height = 30
+    # Merged cells must be styled individually for continuous background fill.
+    for row in ws["A1:H1"]:
+        for cell in row:
+            cell.fill = PatternFill("solid", fgColor="16324F")
+
     ws.merge_cells("A2:H2")
-    ws.get_range("A2").values = [["Counts are calculated from available source files. Blank values are not verified; see QA report."]]
-    ws.get_range("A2:H2").format = {
-        "font": {"italic": True, "color": "#4B5563", "size": 9}, "row_height": 23,
-    }
-    ws.get_range("A4:H4").values = [HEADERS]
-    ws.get_range("A4:H4").format = {
-        "fill": "#E5EDF4", "font": {"bold": True, "color": "#16324F", "size": 10},
-        "row_height": 30, "wrap_text": True, "vertical_alignment": "center",
-    }
-    values = [[r.get(k) for k in HEADERS] for r in rows]
-    if values:
-        # JSON-compatible inputs; blanks remain truly blank (not 0).
-        ws.get_range_by_indexes(4, 0, len(values), len(HEADERS)).values = values
-        ws.get_range_by_indexes(4, 0, len(values), len(HEADERS)).format = {
-            "row_height": 46, "wrap_text": True, "vertical_alignment": "center",
-            "font": {"size": 9},
-        }
-        for i in range(len(values)):
-            if i % 2:
-                ws.get_range_by_indexes(4+i, 0, 1, len(HEADERS)).format.fill = "#F5F8FB"
-    for col, width in {"A": 31, "B": 37, "C": 24, "D": 18,
-                       "E": 13, "F": 17, "G": 16, "H": 64}.items():
-        ws.get_range(f"{col}:{col}").format.column_width = width
-    ws.get_range("E5:G100").set_number_format("#,##0")
-    ws.freeze_panes.freeze_rows(4)
+    ws["A2"] = (
+        "Counts are calculated from available source files. "
+        "Blank values are not verified; see QA report."
+    )
+    ws["A2"].font = Font(name="Aptos", size=9, italic=True, color="4B5563")
+    ws["A2"].alignment = Alignment(vertical="center", indent=1)
+    ws.row_dimensions[2].height = 23
+
+    header_fill = PatternFill("solid", fgColor="E5EDF4")
+    stripe_fill = PatternFill("solid", fgColor="F5F8FB")
+    edge = Side(style="hair", color="DDE6EE")
+    for j, header in enumerate(HEADERS, start=1):
+        cell = ws.cell(row=4, column=j, value=header)
+        cell.fill = header_fill
+        cell.font = Font(name="Aptos", size=10, bold=True, color="16324F")
+        cell.alignment = Alignment(vertical="center", wrap_text=True)
+        cell.border = Border(bottom=Side(style="thin", color="B6C7D5"))
+    ws.row_dimensions[4].height = 30
+
+    for i, record in enumerate(rows, start=5):
+        ws.row_dimensions[i].height = 46
+        for j, key in enumerate(HEADERS, start=1):
+            value = record.get(key)
+            if value == "":
+                value = None
+            cell = ws.cell(row=i, column=j, value=value)
+            cell.font = Font(name="Aptos", size=9, color="1F2937")
+            cell.alignment = Alignment(vertical="center", wrap_text=True)
+            cell.border = Border(bottom=edge)
+            if (i - 5) % 2:
+                cell.fill = stripe_fill
+            if j in (5, 6, 7):
+                cell.number_format = "#,##0"
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    for column, width in {
+        "A": 31, "B": 37, "C": 24, "D": 18,
+        "E": 13, "F": 17, "G": 16, "H": 64,
+    }.items():
+        ws.column_dimensions[column].width = width
+    ws.freeze_panes = "A5"
+    if rows:
+        ws.auto_filter.ref = f"A4:H{len(rows)+4}"
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.print_options.horizontalCentered = True
+    ws.print_title_rows = "1:4"
     target.parent.mkdir(parents=True, exist_ok=True)
-    SpreadsheetFile.export_xlsx(wb).save(str(target))
+    wb.save(target)
 
 
 def run(settings: Settings = Settings()) -> tuple[list[dict[str, Any]], dict[str, Any]]:
