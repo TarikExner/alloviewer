@@ -1,0 +1,785 @@
+"""Statistical supplement for AlloViewer Figures 3--5.
+
+Reads only already computed CSV files in ./results. No re-inference, tuning,
+figure imports, or access to source images is necessary.
+
+Outputs (defaults to ./results):
+    Supplementary_Table_S3.xlsx    one worksheet, ready for supplementary upload
+    Supplementary_Table_S3.csv     same table, readily pasted into Word
+    Supplementary_Table_S3_numeric_audit.csv
+    Supplementary_Table_S3_QA.json
+
+Required input CSVs:
+    manual_segmentation_comparison_v2.csv       (Figure 3D)
+    testing_val_CPIJ_small_inst_seg.csv         (Figure 3E)
+    figure4_all_scoring_images.csv              (Figure 4C/D)
+    figure4_review_image_scores.csv             (Figure 4C/D)
+    flow_validation_summary.csv                 (Figure 5C)
+    flow_validation_metrics_long.csv            (Figure 5C)
+    flow_validation_igg_median_ratios.csv       (Figure 5C)
+
+Primary hypothesis tests: paired two-sided cluster sign-flip permutation tests
+for mean differences in center F1 (UNet - CellPose-SAM) in real and simulated
+images. Separate Holm adjustment for the two primary tests. Secondary metrics
+get a separate Holm family. Source-image is the pair/cluster for Figure 3;
+experiment is the resampling cluster for Figures 4 and 5. All other results
+are estimates and 95% confidence intervals (not unsupported superiority tests).
+
+Requirements for statistics: numpy, pandas. Workbook export: artifact_tool.
+No openpyxl, matplotlib, seaborn, or AlloViewer imports are needed.
+
+Usage from the repository root:
+    python -m alloviewer.dev.validation.stats_calculation --results-dir ./results
+or:
+    python alloviewer/dev/validation/stats_calculation.py --results-dir ./results
+
+At least two independent clusters are required for an inferential confidence
+interval; undefined results are explicitly marked NA. This analysis does not
+establish clinical crossmatch diagnostic sensitivity/specificity.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import warnings
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Sequence
+
+import numpy as np
+import pandas as pd
+
+
+SCORE_ORDER = (1, 2, 4, 6, 8)
+PRIMARY = "F1_center_4px"
+SEGMENTATION_METRICS = (
+    PRIMARY,
+    "center_precision_r4",
+    "center_recall_r4",
+    "instance_f1_iou_0p5",
+    "mean_instance_dice_all_gt_iou_0p5",
+    "pixel_dice",
+)
+METRIC_LABELS = {
+    PRIMARY: "Center-detection F1 (4 px)",
+    "center_precision_r4": "Center precision (4 px)",
+    "center_recall_r4": "Center recall (4 px)",
+    "instance_f1_iou_0p5": "Instance F1 (IoU 0.5)",
+    "mean_instance_dice_all_gt_iou_0p5": "Mean instance Dice (IoU 0.5)",
+    "pixel_dice": "Pixel Dice",
+}
+CENTER_NAMES = {"Frankfurt": "Center 1 (Frankfurt)",
+                "Berlin": "Center 2 (Berlin)",
+                "Ulm": "Center 3 (Ulm)"}
+GATES = {
+    "edge_exclusion": "Edge exclusion",
+    "singlets": "Singlets",
+    "lymphocytes": "Lymphocytes",
+    "t_cells": "T-cell gate",
+    "b_cells": "B-cell gate",
+}
+# These must match the Figure 5 source module at the time of generation.
+IGG_CUTOFFS = {
+    "Frankfurt": {"T_cells": 3.5, "B_cells": 3.8},
+    "Ulm": {"T_cells": 3.5, "B_cells": 3.8},
+}
+DEFAULT_PARC_ALGORITHM = "parc"
+DEFAULT_PARC_RESOLUTION = 1.0
+
+COLUMNS = [
+    "Panel", "Cohort", "Comparison / endpoint", "N observations",
+    "N independent clusters", "Result", "95% CI", "Paired difference",
+    "P (two-sided)", "P (Holm)", "Interpretation / reference",
+]
+
+
+@dataclass(frozen=True)
+class Settings:
+    results_dir: Path = Path("./results")
+    output_dir: Path | None = None
+    bootstraps: int = 5000
+    permutations: int = 19999
+    seed: int = 187
+    primary_only: bool = False
+    csv_only: bool = False
+
+    def __post_init__(self):
+        if self.bootstraps < 100:
+            raise ValueError("bootstraps must be >= 100")
+        if self.permutations < 99:
+            raise ValueError("permutations must be >= 99")
+
+
+def _read(root: Path, name: str, required: Sequence[str]) -> pd.DataFrame:
+    path = root / name
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing required input: {path}")
+    df = pd.read_csv(path, low_memory=False)
+    if df.empty:
+        raise ValueError(f"Empty input CSV: {path}")
+    missing = set(required) - set(df.columns)
+    if missing:
+        raise ValueError(f"{name} missing columns: {sorted(missing)}")
+    return df
+
+
+def _numeric(s: pd.Series, name: str, *, unit: bool = False) -> pd.Series:
+    out = pd.to_numeric(s, errors="coerce")
+    bad = s.notna() & ~np.isfinite(out)
+    if bad.any():
+        warnings.warn(f"{name}: {int(bad.sum())} non-numeric/non-finite values excluded")
+    if unit and out.dropna().size and not out.dropna().between(0, 1).all():
+        raise ValueError(f"{name}: values must be within [0,1]")
+    return out
+
+
+def _method(s: pd.Series) -> pd.Series:
+    normalized = s.astype("string").str.strip().str.casefold()
+    return normalized.map({
+        "unet": "UNet", "alloviewer_unet": "UNet", "alloviewer": "UNet",
+        "cellpose": "CellPose-SAM", "cellpose-sam": "CellPose-SAM",
+        "cellpose_sam": "CellPose-SAM", "cellpose4": "CellPose-SAM",
+    })
+
+
+def _unique(df: pd.DataFrame, keys: list[str], desc: str) -> None:
+    dup = df.duplicated(keys, keep=False)
+    if dup.any():
+        examples = df.loc[dup, keys].head(5).to_dict("records")
+        raise ValueError(f"{desc}: duplicate rows for {keys}; examples: {examples}")
+
+
+def _bootstrap_means(values: np.ndarray, rng: np.random.Generator,
+                     n_boot: int) -> tuple[float, float]:
+    """Percentile CI for the unweighted mean of independent cluster means."""
+    vals = np.asarray(values, dtype=float)
+    vals = vals[np.isfinite(vals)]
+    if len(vals) < 2:
+        return np.nan, np.nan
+    results = np.empty(n_boot, dtype=float)
+    for i in range(0, n_boot, 512):
+        width = min(n_boot - i, 512)
+        idx = rng.integers(0, len(vals), size=(width, len(vals)))
+        results[i:i + width] = vals[idx].mean(axis=1)
+    return tuple(map(float, np.quantile(results, [0.025, 0.975])))
+
+
+def _signflip_p(differences: np.ndarray, rng: np.random.Generator,
+                n_perm: int) -> float:
+    """Two-sided paired cluster sign-flip permutation test, mean statistic.
+
+    Null: the sign of the paired difference is exchangeable per cluster.
+    Exact enumeration for 2..15 clusters; otherwise seeded Monte Carlo.
+    """
+    d = np.asarray(differences, dtype=float)
+    d = d[np.isfinite(d)]
+    if len(d) < 2:
+        return np.nan
+    observed = abs(d.mean())
+    if not np.any(d):
+        return 1.0
+    if len(d) <= 15:
+        n = 2 ** len(d)
+        # Stream exact sign configurations to keep memory bounded.
+        extreme = 0
+        for i in range(n):
+            signed = sum((1.0 if (i >> j) & 1 else -1.0) * v
+                         for j, v in enumerate(d)) / len(d)
+            if abs(signed) >= observed - 1e-12:
+                extreme += 1
+        return float(extreme / n)
+    extreme = 0
+    for start in range(0, n_perm, 512):
+        count = min(n_perm - start, 512)
+        signs = rng.integers(0, 2, size=(count, len(d)), dtype=np.int8) * 2 - 1
+        stats = np.abs((signs * d).mean(axis=1))
+        extreme += int((stats >= observed - 1e-12).sum())
+    return float((extreme + 1) / (n_perm + 1))
+
+
+def _holm(rows: list[dict[str, Any]]) -> None:
+    """Holm adjustment within primary tests and within secondary tests."""
+    for family in ("primary", "secondary"):
+        which = [i for i, row in enumerate(rows)
+                 if row.get("family") == family and np.isfinite(row.get("p", np.nan))]
+        if not which:
+            continue
+        which.sort(key=lambda i: rows[i]["p"])
+        running = 0.0
+        m = len(which)
+        for rank, i in enumerate(which):
+            running = max(running, min(1.0, (m - rank) * rows[i]["p"]))
+            rows[i]["_p_holm"] = running
+
+
+def _row(panel: str, cohort: str, endpoint: str, n_obs: int,
+         n_clusters: int, result: str, *, ci: tuple[float, float] | None = None,
+         delta: str = "", p: float = np.nan, family: str = "",
+         notes: str = "", scale: str = "number",
+         **audit: Any) -> dict[str, Any]:
+    return dict(panel=panel, cohort=cohort, endpoint=endpoint,
+                n_observations=int(n_obs), n_clusters=int(n_clusters),
+                result=result, ci_lo=None if ci is None else ci[0],
+                ci_hi=None if ci is None else ci[1], delta=delta,
+                p=p, family=family, notes=notes, scale=scale, **audit)
+
+
+def _fmt_float(v: float, ndigits: int = 3) -> str:
+    if not np.isfinite(v):
+        return "NA"
+    return f"{v:.{ndigits}f}"
+
+
+def _fmt_p(v: float) -> str:
+    if not np.isfinite(v):
+        return "—"
+    if v < 1e-4:
+        return "<0.0001"
+    return f"{v:.4f}" if v < 0.01 else f"{v:.3f}"
+
+
+def _fmt_ci(lo: float | None, hi: float | None, scale: str = "number") -> str:
+    if lo is None or hi is None or not np.isfinite([lo, hi]).all():
+        return "NA"
+    if scale == "percent":
+        return f"{lo * 100:.1f}–{hi * 100:.1f}%"
+    return f"{lo:.3f}–{hi:.3f}"
+
+
+def _paired_real(root: Path, metric: str) -> pd.DataFrame:
+    df = _read(root, "manual_segmentation_comparison_v2.csv",
+               ["level", "status", "source_image_key", "human_annotator", "method", metric])
+    df = df.loc[df["level"].astype(str).str.lower().eq("image") &
+                df["status"].astype(str).str.lower().eq("ok")].copy()
+    if "unet_mode" in df:
+        df = df.loc[df["unet_mode"].eq("small")]
+    df["algorithm"] = _method(df["method"])
+    df = df.loc[df["algorithm"].notna()].copy()
+    df[metric] = _numeric(df[metric], f"real {metric}", unit=True)
+    df = df.dropna(subset=[metric, "source_image_key", "human_annotator"])
+    k = ["source_image_key", "human_annotator"]
+    _unique(df, k + ["algorithm"], "Figure 3D")
+    wide = df.pivot(index=k, columns="algorithm", values=metric)
+    if not {"UNet", "CellPose-SAM"}.issubset(wide.columns):
+        raise ValueError("Figure 3D lacks either UNet or CellPose-SAM")
+    wide = wide.dropna(subset=["UNet", "CellPose-SAM"]).reset_index()
+    if wide.empty:
+        raise ValueError(f"No paired real observations for {metric}")
+    # Average only annotators represented in BOTH methods for each source image.
+    return wide.groupby("source_image_key", as_index=False)[["UNet", "CellPose-SAM"]].mean()
+
+
+def _paired_simulated(root: Path, metric: str) -> pd.DataFrame:
+    df = _read(root, "testing_val_CPIJ_small_inst_seg.csv",
+               ["metric_level", "sample_idx", metric])
+    df = df.loc[df["metric_level"].astype(str).str.lower().eq("image")].copy()
+    if "unet_mode" in df:
+        df = df.loc[df["unet_mode"].eq("small")]
+    # Figure 3 uses dataset_mode; the CPIJ file may also carry method.
+    method_col = "dataset_mode" if "dataset_mode" in df else "method"
+    if method_col not in df:
+        raise ValueError("CPIJ missing both dataset_mode and method")
+    df["algorithm"] = _method(df[method_col])
+    df = df.loc[df["algorithm"].notna()].copy()
+    df[metric] = _numeric(df[metric], f"simulated {metric}", unit=True)
+    df = df.dropna(subset=[metric, "sample_idx"])
+    df["sample_idx"] = pd.to_numeric(df["sample_idx"], errors="raise").astype(int)
+    _unique(df, ["sample_idx", "algorithm"], "Figure 3E")
+    wide = df.pivot(index="sample_idx", columns="algorithm", values=metric)
+    if not {"UNet", "CellPose-SAM"}.issubset(wide.columns):
+        raise ValueError("Figure 3E lacks either UNet or CellPose-SAM")
+    wide = wide.dropna(subset=["UNet", "CellPose-SAM"]).reset_index()
+    if wide.empty:
+        raise ValueError(f"No paired simulated observations for {metric}")
+    return wide
+
+
+def figure3_statistics(root: Path, settings: Settings, qa: dict[str, Any]) -> list[dict[str, Any]]:
+    rows = []
+    for panel, source, loader, cohort in (
+        ("Figure 3D", "manual_segmentation_comparison_v2.csv", _paired_real, "Real microscopy"),
+        ("Figure 3E", "testing_val_CPIJ_small_inst_seg.csv", _paired_simulated, "Simulated test set"),
+    ):
+        available = set(_read(root, source, [PRIMARY]).columns)
+        metrics = [m for m in SEGMENTATION_METRICS if m in available]
+        if settings.primary_only:
+            metrics = [PRIMARY]
+        for metric in metrics:
+            paired = loader(root, metric)
+            unet = paired["UNet"].to_numpy(dtype=float)
+            competitor = paired["CellPose-SAM"].to_numpy(dtype=float)
+            diff = unet - competitor
+            rng_ci = np.random.default_rng(settings.seed + (0 if panel == "Figure 3D" else 10000)
+                                       + SEGMENTATION_METRICS.index(metric) * 37)
+            rng_p = np.random.default_rng(settings.seed + (100 if panel == "Figure 3D" else 10100)
+                                      + SEGMENTATION_METRICS.index(metric) * 37)
+            lo, hi = _bootstrap_means(diff, rng_ci, settings.bootstraps)
+            p = _signflip_p(diff, rng_p, settings.permutations)
+            rows.append(_row(
+                panel, cohort, METRIC_LABELS[metric], len(diff), len(diff),
+                f"UNet {_fmt_float(unet.mean())}; CellPose-SAM {_fmt_float(competitor.mean())}",
+                ci=(lo, hi), delta=_fmt_float(diff.mean()), p=p,
+                family="primary" if metric == PRIMARY else "secondary",
+                notes="Paired source-image mean Δ (UNet − CellPose-SAM); 95% CI for Δ; "
+                      "source-image sign-flip permutation; independent images",
+                effect_mean=float(diff.mean()), mean_unet=float(unet.mean()),
+                mean_competitor=float(competitor.mean()),
+            ))
+            qa[f"{panel}/{metric}"] = {"n_pairs": len(diff),
+                                        "mean_unet": float(unet.mean()),
+                                        "mean_cellpose_sam": float(competitor.mean()),
+                                        "paired_difference": float(diff.mean())}
+    return rows
+
+
+def _clustered_rate(df: pd.DataFrame, cluster: str, vector: pd.Series,
+                    settings: Settings, seed_offset: int) -> tuple[float, tuple[float, float], int]:
+    """Pooled image-level proportion with experiment-cluster bootstrap CI.
+
+    This yields the same point estimate as the image-count fraction in the
+    figure, while resampling entire experiments (rather than individual wells).
+    """
+    tmp = pd.DataFrame({"cluster": df[cluster].astype(str).to_numpy(),
+                        "value": pd.to_numeric(vector, errors="coerce").to_numpy()},
+                       index=df.index).dropna(subset=["value"])
+    if tmp.empty:
+        return np.nan, (np.nan, np.nan), 0
+    group = tmp.groupby("cluster", sort=True).value.agg(["sum", "count"])
+    totals = group[["sum", "count"]].to_numpy(dtype=float)
+    overall = float(totals[:, 0].sum() / totals[:, 1].sum())
+    if len(totals) < 2:
+        return overall, (np.nan, np.nan), len(totals)
+    rng = np.random.default_rng(settings.seed + seed_offset)
+    draws = np.empty(settings.bootstraps, dtype=float)
+    for i in range(0, settings.bootstraps, 512):
+        width = min(settings.bootstraps - i, 512)
+        idx = rng.integers(len(totals), size=(width, len(totals)))
+        sampled = totals[idx].sum(axis=1)
+        draws[i:i+width] = sampled[:, 0] / sampled[:, 1]
+    ci = tuple(map(float, np.quantile(draws, [0.025, 0.975])))
+    return overall, ci, len(totals)
+
+
+def _binary_measures(ref: np.ndarray, pred: np.ndarray) -> dict[str, float]:
+    ref = np.asarray(ref, dtype=bool)
+    pred = np.asarray(pred, dtype=bool)
+    tp = float(np.sum(ref & pred))
+    tn = float(np.sum(~ref & ~pred))
+    fp = float(np.sum(~ref & pred))
+    fn = float(np.sum(ref & ~pred))
+    def div(num: float, den: float) -> float:
+        return num / den if den else np.nan
+    return {
+        "agreement": div(tp + tn, tp + tn + fp + fn),
+        "sensitivity": div(tp, tp + fn),
+        "specificity": div(tn, tn + fp),
+        "ppv": div(tp, tp + fp),
+        "npv": div(tn, tn + fn),
+        "fpr": div(fp, fp + tn),
+        "fnr": div(fn, fn + tp),
+        "tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp),
+    }
+
+
+def _clustered_binary(df: pd.DataFrame, ref_col: str, pred_col: str,
+                      settings: Settings, seed_offset: int) -> dict[str, Any]:
+    """Pooled classification estimates with experiment-cluster bootstrap CIs.
+
+    Preserve experiment-level joint (reference, prediction) vectors when
+    resampling; proportions use the pooled estimand (not equal experiment
+    weighting) to match the confusion matrices.
+    """
+    records = []
+    for _, part in df.groupby("cluster", sort=True):
+        vals = _binary_measures(part[ref_col].to_numpy(dtype=bool),
+                                part[pred_col].to_numpy(dtype=bool))
+        records.append([vals[k] for k in ("tn", "fp", "fn", "tp")])
+    if not records:
+        raise ValueError("No experiments in binary comparison")
+    counts = np.asarray(records, dtype=float)
+    point = counts.sum(axis=0)
+    metric_names = ["agreement", "sensitivity", "specificity", "ppv", "npv", "fpr", "fnr"]
+    def calculate(cnt: np.ndarray) -> np.ndarray:
+        tn, fp, fn, tp = [cnt[..., i] for i in range(4)]
+        def frac(n, d):
+            return np.divide(n, d, out=np.full(np.broadcast_shapes(np.shape(n), np.shape(d)),
+                                               np.nan, dtype=float), where=d > 0)
+        return np.stack((frac(tn + tp, tn + tp + fp + fn), frac(tp, tp + fn),
+                         frac(tn, tn + fp), frac(tp, tp + fp), frac(tn, tn + fn),
+                         frac(fp, fp + tn), frac(fn, fn + tp)), axis=-1)
+    point_values = calculate(point)
+    ci = {k: (np.nan, np.nan) for k in metric_names}
+    if len(counts) >= 2:
+        rng = np.random.default_rng(settings.seed + seed_offset)
+        draws = np.empty((settings.bootstraps, len(metric_names)))
+        for start in range(0, settings.bootstraps, 512):
+            width = min(512, settings.bootstraps - start)
+            idx = rng.integers(len(counts), size=(width, len(counts)))
+            draws[start:start+width] = calculate(counts[idx].sum(axis=1))
+        for i, key in enumerate(metric_names):
+            finite = draws[:, i][np.isfinite(draws[:, i])]
+            if len(finite) >= settings.bootstraps * 0.8:
+                ci[key] = tuple(map(float, np.quantile(finite, [0.025, 0.975])))
+    out = {k: float(point_values[i]) for i, k in enumerate(metric_names)}
+    out.update({f"{k}_ci": ci[k] for k in metric_names})
+    out.update(zip(("tn", "fp", "fn", "tp"), map(int, point)))
+    out["n_clusters"] = len(counts)
+    return out
+
+
+def _binary_rows(panel: str, cohort: str, desc: str, df: pd.DataFrame,
+                 ref: str, pred: str, settings: Settings, seed_offset: int,
+                 note: str) -> list[dict[str, Any]]:
+    summary = _clustered_binary(df, ref, pred, settings, seed_offset)
+    out = []
+    for metric, label in (
+        ("agreement", "Binary positive/negative agreement"),
+        ("sensitivity", "Positive agreement (sensitivity vs reference)"),
+        ("specificity", "Negative agreement (specificity vs reference)"),
+        ("ppv", "Positive predictive agreement (PPV vs reference)"),
+        ("npv", "Negative predictive agreement (NPV vs reference)"),
+        ("fpr", "False-positive rate vs reference"),
+        ("fnr", "False-negative rate vs reference"),
+    ):
+        value = summary[metric]
+        lo, hi = summary[f"{metric}_ci"]
+        out.append(_row(panel, cohort, f"{desc}: {label}", len(df), summary["n_clusters"],
+                        f"{100*value:.1f}%" if np.isfinite(value) else "NA",
+                        ci=(lo, hi), scale="percent", notes=note,
+                        tn=summary["tn"], fp=summary["fp"],
+                        fn=summary["fn"], tp=summary["tp"]))
+    return out
+
+
+def figure4_statistics(root: Path, settings: Settings, qa: dict[str, Any]) -> list[dict[str, Any]]:
+    scores = _read(root, "figure4_all_scoring_images.csv",
+                   ["site", "Folder", "median_human", "unet_score", "human_pattern",
+                    "human_1", "human_2", "human_3", "unet_differs_median"])
+    reviews = _read(root, "figure4_review_image_scores.csv",
+                    ["site", "Folder", "unet_score", "corrected_unet_score", "correction_valid"])
+    if {"well", "image_name"}.issubset(scores.columns):
+        _unique(scores, ["site", "Folder", "well", "image_name"], "Figure 4 scores")
+    scores["cluster"] = scores["site"].astype(str) + "|" + scores["Folder"].astype(str)
+    reviews["cluster"] = reviews["site"].astype(str) + "|" + reviews["Folder"].astype(str)
+    for col in ("median_human", "unet_score", "human_1", "human_2", "human_3"):
+        scores[col] = _numeric(scores[col], f"scores:{col}")
+        if not scores[col].isin(SCORE_ORDER).all():
+            raise ValueError(f"Figure 4: invalid ordinal score in {col}")
+    # Never assume a missing review is equivalent to an unchanged score.
+    valid = reviews["correction_valid"].astype(str).str.strip().str.casefold().eq("true")
+    reviews = reviews.loc[valid].copy()
+    if reviews.empty:
+        raise ValueError("Figure 4 has no valid completed correction reviews")
+    for col in ("unet_score", "corrected_unet_score"):
+        reviews[col] = _numeric(reviews[col], f"reviews:{col}")
+        if not reviews[col].isin(SCORE_ORDER).all():
+            raise ValueError(f"Figure 4: invalid ordinal score in {col}")
+    if {"well", "image_name"}.issubset(reviews.columns):
+        _unique(reviews, ["site", "Folder", "well", "image_name"], "Figure 4 reviews")
+
+    rows = []
+    for site, panel in (("Frankfurt", "Figure 4C"), ("Berlin", "Figure 4D")):
+        group = scores.loc[scores["site"].eq(site)].copy()
+        good = reviews.loc[reviews["site"].eq(site)].copy()
+        if group.empty:
+            raise ValueError(f"No Figure 4 scores for {site}")
+        if good.empty:
+            raise ValueError(f"No Figure 4 valid reviews for {site}")
+        cohort = CENTER_NAMES[site]
+        reference = "Median of three human annotators; surrogate assay-score reference, not biological truth"
+        group["human_positive"] = group["median_human"].ge(4)
+        group["alloviewer_positive"] = group["unet_score"].ge(4)
+        rows.extend(_binary_rows(panel, cohort, "All eligible wells", group,
+                                 "human_positive", "alloviewer_positive", settings,
+                                 1000 if site == "Frankfurt" else 2000, reference))
+        # Existing 2/4 borderline bins: selected by either UNet or median.
+        border = group.loc[group["median_human"].isin((2, 4)) |
+                           group["unet_score"].isin((2, 4))].copy()
+        if not border.empty:
+            rows.extend(_binary_rows(panel, cohort, "Borderline scores (2/4)", border,
+                                     "human_positive", "alloviewer_positive", settings,
+                                     1100 if site == "Frankfurt" else 2100,
+                                     reference + "; subset defined by either method's score of 2 or 4"))
+        for label, series in (
+            ("Exact ordinal agreement vs human median", group["unet_score"].eq(group["median_human"])),
+            ("Unanimous human scoring (3:0)", group["human_pattern"].eq("3:0")),
+            ("Majority human scoring (2:1)", group["human_pattern"].eq("2:1")),
+            ("Three distinct human scores (1:1:1)", group["human_pattern"].eq("1:1:1")),
+        ):
+            val, ci, nc = _clustered_rate(group, "cluster", series.astype(float), settings,
+                                         3000 + len(rows))
+            rows.append(_row(panel, cohort, label, len(group), nc,
+                             f"{100*val:.1f}%", ci=ci, scale="percent",
+                             notes="Image-weighted proportion, experiment-cluster bootstrap CI"))
+        # Ensure reviews represent the originally discordant subset only.
+        if "unet_differs_median" in good.columns:
+            if not good["unet_differs_median"].astype(str).str.strip().str.casefold().eq("true").all():
+                raise ValueError(f"{site}: corrected reviews contain originally concordant images")
+        if len(good) > int(group["unet_score"].ne(group["median_human"]).sum()):
+            raise ValueError(f"{site}: more completed reviews than discordant images")
+        original = good["unet_score"].astype(int)
+        corrected = good["corrected_unet_score"].astype(int)
+        for label, vector in (
+            ("Manual review: exact score retained", original.eq(corrected)),
+            ("Manual review: binary call retained", original.ge(4).eq(corrected.ge(4))),
+            ("Manual review: negative → positive", ~original.ge(4) & corrected.ge(4)),
+            ("Manual review: positive → negative", original.ge(4) & ~corrected.ge(4)),
+        ):
+            rate, ci, nc = _clustered_rate(good, "cluster", vector.astype(float),
+                                           settings, 5000 + len(rows))
+            n_events = int(vector.sum())
+            rows.append(_row(panel, cohort, label, len(good), nc,
+                             f"{n_events}/{len(good)} ({100*n_events/len(good):.1f}%)",
+                             ci=ci, scale="percent",
+                             notes="Only discordant images with valid completed cell-level reviews; "
+                                   "Point estimate and CI both use pooled image counts and experiment-cluster resampling"))
+        qa[site] = {"all_images": len(group), "experiments": group["cluster"].nunique(),
+                    "discordant_images": int(group["unet_score"].ne(group["median_human"]).sum()),
+                    "valid_reviews": len(good), "review_experiments": good["cluster"].nunique(),
+                    "missing_valid_reviews": int(group["unet_score"].ne(group["median_human"]).sum()) - len(good)}
+    return rows
+
+
+def _selected_parc(root: Path) -> tuple[str, str]:
+    summary = _read(root, "flow_validation_summary.csv",
+                    ["algorithm", "algorithm_params_json"])
+    settings = summary[["algorithm", "algorithm_params_json"]].drop_duplicates()
+    matched = []
+    for _, row in settings.iterrows():
+        if str(row["algorithm"]).strip().casefold() != DEFAULT_PARC_ALGORITHM:
+            continue
+        try:
+            params = json.loads(row["algorithm_params_json"])
+        except (ValueError, TypeError) as exc:
+            raise ValueError("Invalid PARC parameters JSON") from exc
+        if float(params.get("resolution_parameter", np.nan)) == DEFAULT_PARC_RESOLUTION:
+            matched.append((str(row["algorithm"]), str(row["algorithm_params_json"])))
+    if len(matched) != 1:
+        raise ValueError(f"Expected exactly one default PARC resolution={DEFAULT_PARC_RESOLUTION} "
+                         f"configuration; found {matched}")
+    return matched[0]
+
+
+def _select_setting(df: pd.DataFrame, selected: tuple[str, str]) -> pd.DataFrame:
+    if not {"algorithm", "algorithm_params_json"}.issubset(df.columns):
+        raise ValueError("Flow CSV missing algorithm/algorithm_params_json")
+    return df.loc[df["algorithm"].astype(str).eq(selected[0]) &
+                  df["algorithm_params_json"].astype(str).eq(selected[1])].copy()
+
+
+def figure5_statistics(root: Path, settings: Settings, qa: dict[str, Any]) -> list[dict[str, Any]]:
+    chosen = _selected_parc(root)
+    gates = _read(root, "flow_validation_metrics_long.csv",
+                  ["dataset", "experiment", "file_name", "gate", "f1",
+                   "algorithm", "algorithm_params_json"])
+    igg = _read(root, "flow_validation_igg_median_ratios.csv",
+                ["dataset", "experiment", "sample", "role", "cell_type",
+                 "igg_median_ratio_ground_truth", "igg_median_ratio_predicted",
+                 "algorithm", "algorithm_params_json"])
+    gates = _select_setting(gates, chosen)
+    igg = _select_setting(igg, chosen)
+    if gates.empty or igg.empty:
+        raise ValueError("Selected PARC setting has no gating or IgG data")
+    gates = gates.loc[~(gates["dataset"].eq("Frankfurt") &
+                          gates["gate"].eq("singlets"))].copy()
+    gates = gates.loc[gates["gate"].isin(GATES)].copy()
+    _unique(gates, ["dataset", "experiment", "file_name", "gate"], "Figure 5 gating")
+    gates["f1"] = _numeric(gates["f1"], "FCXM gating F1", unit=True)
+    gates = gates.dropna(subset=["f1"])
+    rows = []
+    for center in ("Frankfurt", "Ulm"):
+        per_center = gates.loc[gates["dataset"].eq(center)]
+        if per_center.empty:
+            raise ValueError(f"No gating data for {center} and selected PARC setting")
+        qa[f"FCXM/{center}"] = {"n_fcs_files": per_center["file_name"].nunique(),
+                                 "n_experiments": per_center["experiment"].nunique()}
+        for gate, label in GATES.items():
+            group = per_center.loc[per_center["gate"].eq(gate)].copy()
+            if group.empty:
+                if center == "Frankfurt" and gate == "singlets":
+                    continue
+                warnings.warn(f"No gating F1 observations for {center}/{gate}")
+                continue
+            # Equal experiment weighting, prevents experiments with many FCS
+            # files from becoming falsely independent or dominating the CI.
+            exp_means = group.groupby("experiment", sort=True)["f1"].mean().to_numpy(float)
+            estimate = float(exp_means.mean())
+            ci = _bootstrap_means(exp_means,
+                                   np.random.default_rng(settings.seed + 8000 + len(rows)),
+                                   settings.bootstraps)
+            rows.append(_row("Figure 5C", CENTER_NAMES[center], f"Gating F1: {label}",
+                             len(group), len(exp_means), f"Mean F1 {estimate:.3f}",
+                             ci=ci, notes="Experiment-weighted mean; reference: manual gates; "
+                                           "95% experiment-cluster bootstrap CI"))
+
+    # Apply EXACTLY the fixed Figure 5 panel-C median-IgG-ratio thresholds.
+    role = igg["role"].fillna("").astype(str).str.strip().str.upper()
+    role = role.str.replace(r"[\s_-]+", "", regex=True)
+    controls = {"NC", "PC", "NEGATIVE", "POSITIVE", "NEGATIVECONTROL", "POSITIVECONTROL"}
+    if igg["role"].isna().any():
+        raise ValueError("FCXM IgG role contains missing entries")
+    igg = igg.loc[~role.isin(controls)].copy()
+    _unique(igg, ["dataset", "experiment", "sample", "cell_type"], "Figure 5 ratios")
+    igg["manual_ratio"] = _numeric(igg["igg_median_ratio_ground_truth"], "manual IgG ratio")
+    igg["auto_ratio"] = _numeric(igg["igg_median_ratio_predicted"], "automated IgG ratio")
+    for center in ("Frankfurt", "Ulm"):
+        for cell_type in ("T_cells", "B_cells"):
+            all_rows = igg.loc[igg["dataset"].eq(center) &
+                               igg["cell_type"].eq(cell_type)].copy()
+            if all_rows.empty:
+                raise ValueError(f"Missing IgG classification data {center}/{cell_type}")
+            all_n = len(all_rows)
+            valid = np.isfinite(all_rows["manual_ratio"]) & np.isfinite(all_rows["auto_ratio"])
+            group = all_rows.loc[valid].copy()
+            if group.empty:
+                raise ValueError(f"No evaluable IgG median ratios for {center}/{cell_type}")
+            cutoff = IGG_CUTOFFS[center][cell_type]
+            group["manual_positive"] = group["manual_ratio"] >= cutoff
+            group["automated_positive"] = group["auto_ratio"] >= cutoff
+            group["cluster"] = group["dataset"].astype(str) + "|" + group["experiment"].astype(str)
+            rows.extend(_binary_rows("Figure 5C", CENTER_NAMES[center],
+                                     f"{cell_type.replace('_', ' ')} IgG median ratio (cutoff {cutoff:g})",
+                                     group, "manual_positive", "automated_positive", settings,
+                                     10000 + len(rows),
+                                     "Reference: manual-gated IgG ratio, same cutoff for both; "
+                                     f"excluded {all_n - len(group)} missing/nonfinite ratio pairs; "
+                                     "not an independent clinical reference"))
+            qa[f"FCXM/{center}/{cell_type}"] = {
+                "n_samples_total": all_n, "n_evaluable": len(group),
+                "n_excluded_nonfinite": all_n - len(group),
+                "n_experiments": group["experiment"].nunique(), "cutoff": cutoff,
+            }
+    qa["FCXM/PARC_selected"] = {"algorithm": chosen[0],
+                                "algorithm_params_json": chosen[1]}
+    return rows
+
+
+def _publication_table(rows: list[dict[str, Any]]) -> pd.DataFrame:
+    out = []
+    for r in rows:
+        ci = _fmt_ci(r.get("ci_lo"), r.get("ci_hi"), r.get("scale", "number"))
+        family = r.get("family", "")
+        out.append({
+            "Panel": r["panel"],
+            "Cohort": r["cohort"],
+            "Comparison / endpoint": r["endpoint"],
+            "N observations": r["n_observations"],
+            "N independent clusters": r["n_clusters"],
+            "Result": r["result"],
+            "95% CI": ci,
+            "Paired difference": r.get("delta", "") if family else "—",
+            "P (two-sided)": _fmt_p(r.get("p", np.nan)) if family else "—",
+            "P (Holm)": _fmt_p(r.get("_p_holm", np.nan)) if family else "—",
+            "Interpretation / reference": r["notes"],
+        })
+    return pd.DataFrame(out, columns=COLUMNS)
+
+
+def _excel(table: pd.DataFrame, destination: Path) -> None:
+    """Write single-sheet xlsx using the spreadsheet artifact_tool library."""
+    try:
+        from artifact_tool import Workbook, SpreadsheetFile
+    except ImportError as exc:
+        raise ImportError("Excel output requires artifact_tool. CSV and audit output "
+                          "have still been written. Re-run with --csv-only or install "
+                          "artifact_tool to create Supplementary_Table_S3.xlsx") from exc
+    wb = Workbook.create()
+    sheet = wb.worksheets.add("Supplementary Table S3")
+    sheet.merge_cells("A1:K1")
+    sheet.get_range("A1").values = [["Supplementary Table S3 | Statistical analysis of Figures 3–5"]]
+    sheet.merge_cells("A2:K2")
+    sheet.get_range("A2").values = [["Center-specific estimates and paired segmentation tests; see interpretation notes for reference standards."]]
+    sheet.get_range("A4:K4").values = [list(table.columns)]
+    if len(table):
+        # Convert pandas/numpy scalars to regular Python types for Excel.
+        matrix = [[None if pd.isna(v) else (v.item() if isinstance(v, np.generic) else v)
+                   for v in row] for row in table.itertuples(index=False, name=None)]
+        sheet.get_range_by_indexes(4, 0, len(matrix), len(COLUMNS)).values = matrix
+    sheet.get_range("A1:K1").format = {
+        "fill": "#15324B", "font": {"color": "#FFFFFF", "bold": True, "size": 14},
+        "row_height": 30, "vertical_alignment": "center",
+    }
+    sheet.get_range("A2:K2").format = {
+        "font": {"color": "#39566D", "italic": True, "size": 10},
+        "row_height": 24,
+    }
+    sheet.get_range("A4:K4").format = {
+        "fill": "#DCE8F2", "font": {"bold": True, "color": "#123047"},
+        "row_height": 30, "vertical_alignment": "center", "wrap_text": True,
+    }
+    widths = {"A": 15, "B": 23, "C": 42, "D": 15, "E": 20,
+              "F": 38, "G": 18, "H": 19, "I": 16, "J": 14, "K": 55}
+    end_row = len(table) + 4
+    for col, width in widths.items():
+        sheet.get_range(f"{col}:{col}").format.column_width = width
+    if len(table):
+        body = sheet.get_range(f"A5:K{end_row}")
+        body.format.row_height = 22
+        body.format.vertical_alignment = "center"
+        sheet.get_range(f"K5:K{end_row}").format.wrap_text = True
+        sheet.get_range(f"C5:C{end_row}").format.wrap_text = True
+        sheet.get_range(f"D5:E{end_row}").set_number_format("0")
+        # Light section separators, without altering the underlying values.
+        for i in range(len(table)):
+            if i == 0 or table.iloc[i]["Panel"] != table.iloc[i-1]["Panel"]:
+                sheet.get_range(f"A{i+5}:K{i+5}").format.fill = "#EFF4F8"
+    sheet.freeze_panes.freeze_rows(4)
+    SpreadsheetFile.export_xlsx(wb).save(str(destination))
+
+
+def run(settings: Settings) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
+    root = Path(settings.results_dir)
+    output = Path(settings.output_dir) if settings.output_dir is not None else root
+    output.mkdir(parents=True, exist_ok=True)
+    qa: dict[str, Any] = {
+        "settings": {"seed": settings.seed, "bootstraps": settings.bootstraps,
+                     "permutations": settings.permutations,
+                     "primary_only": settings.primary_only},
+        "input_dir": str(root.resolve()),
+        "statistical_unit": "Figure 3: source image; Figures 4–5: experiment",
+        "cautions": [
+            "Reference medians/manual gates are not independent biological ground truth.",
+            "Correction rates condition on preselected AlloViewer–human discordance.",
+            "The two Figure 3 primary p-values form a Holm correction family; "
+            "secondary segmentation metrics are a separate family.",
+            "CI methods differ: Figure 3 and gating F1 are equal-cluster estimates; "
+            "binary agreement uses pooled counts with cluster resampling.",
+        ],
+    }
+    rows = []
+    rows.extend(figure3_statistics(root, settings, qa))
+    rows.extend(figure4_statistics(root, settings, qa))
+    rows.extend(figure5_statistics(root, settings, qa))
+    _holm(rows)
+    table = _publication_table(rows)
+    numeric_audit = pd.DataFrame(rows)
+    table.to_csv(output / "Supplementary_Table_S3.csv", index=False)
+    numeric_audit.to_csv(output / "Supplementary_Table_S3_numeric_audit.csv", index=False)
+    with (output / "Supplementary_Table_S3_QA.json").open("w", encoding="utf-8") as handle:
+        json.dump(qa, handle, indent=2, ensure_ascii=False)
+    if not settings.csv_only:
+        _excel(table, output / "Supplementary_Table_S3.xlsx")
+    print(f"Supplementary Table S3: {len(table)} rows written to {output}")
+    return table, numeric_audit, qa
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--results-dir", type=Path, default=Path("./results"))
+    parser.add_argument("--output-dir", type=Path, default=None)
+    parser.add_argument("--bootstraps", type=int, default=5000)
+    parser.add_argument("--permutations", type=int, default=19999)
+    parser.add_argument("--seed", type=int, default=187)
+    parser.add_argument("--primary-only", action="store_true", help="Test only center F1 for Figure 3")
+    parser.add_argument("--csv-only", action="store_true", help="Skip optional Excel export")
+    args = parser.parse_args(argv)
+    run(Settings(results_dir=args.results_dir, output_dir=args.output_dir,
+                 bootstraps=args.bootstraps, permutations=args.permutations,
+                 seed=args.seed, primary_only=args.primary_only,
+                 csv_only=args.csv_only))
+
+
+if __name__ == "__main__":
+    main()
+
