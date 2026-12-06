@@ -25,8 +25,8 @@ get a separate Holm family. Source-image is the pair/cluster for Figure 3;
 experiment is the resampling cluster for Figures 4 and 5. All other results
 are estimates and 95% confidence intervals (not unsupported superiority tests).
 
-Requirements for statistics: numpy, pandas. Workbook export: artifact_tool.
-No openpyxl, matplotlib, seaborn, or AlloViewer imports are needed.
+Requirements: numpy, pandas; openpyxl for the Excel workbook.
+No matplotlib, seaborn, or AlloViewer imports are needed.
 
 Usage from the repository root:
     python -m alloviewer.dev.validation.stats_calculation --results-dir ./results
@@ -677,55 +677,82 @@ def _publication_table(rows: list[dict[str, Any]]) -> pd.DataFrame:
 
 
 def _excel(table: pd.DataFrame, destination: Path) -> None:
-    """Write single-sheet xlsx using the spreadsheet artifact_tool library."""
-    try:
-        from artifact_tool import Workbook, SpreadsheetFile
-    except ImportError as exc:
-        raise ImportError("Excel output requires artifact_tool. CSV and audit output "
-                          "have still been written. Re-run with --csv-only or install "
-                          "artifact_tool to create Supplementary_Table_S3.xlsx") from exc
-    wb = Workbook.create()
-    sheet = wb.worksheets.add("Supplementary Table S3")
-    sheet.merge_cells("A1:K1")
-    sheet.get_range("A1").values = [["Supplementary Table S3 | Statistical analysis of Figures 3–5"]]
-    sheet.merge_cells("A2:K2")
-    sheet.get_range("A2").values = [["Center-specific estimates and paired segmentation tests; see interpretation notes for reference standards."]]
-    sheet.get_range("A4:K4").values = [list(table.columns)]
+    """Export a single-sheet supplementary statistics table via openpyxl."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Supplementary Table S3"
+    ws.sheet_view.showGridLines = False
+    ws.merge_cells("A1:K1")
+    ws["A1"] = "Supplementary Table S3 | Statistical analysis of Figures 3–5"
+    for row in ws["A1:K1"]:
+        for cell in row:
+            cell.fill = PatternFill("solid", fgColor="15324B")
+    ws["A1"].font = Font(name="Aptos", size=14, bold=True, color="FFFFFF")
+    ws["A1"].alignment = Alignment(vertical="center", indent=1)
+    ws.row_dimensions[1].height = 30
+
+    ws.merge_cells("A2:K2")
+    ws["A2"] = (
+        "Center-specific estimates and paired segmentation tests; "
+        "see interpretation notes for reference standards."
+    )
+    ws["A2"].font = Font(name="Aptos", size=10, italic=True, color="39566D")
+    ws["A2"].alignment = Alignment(vertical="center", indent=1)
+    ws.row_dimensions[2].height = 24
+
+    header_fill = PatternFill("solid", fgColor="DCE8F2")
+    section_fill = PatternFill("solid", fgColor="EFF4F8")
+    line = Side(style="hair", color="DEE7EF")
+    for j, header in enumerate(table.columns, start=1):
+        cell = ws.cell(row=4, column=j, value=str(header))
+        cell.fill = header_fill
+        cell.font = Font(name="Aptos", size=10, bold=True, color="123047")
+        cell.alignment = Alignment(vertical="center", wrap_text=True)
+        cell.border = Border(bottom=Side(style="thin", color="A5B9C9"))
+    ws.row_dimensions[4].height = 30
+
+    previous_panel = None
+    for i, row in enumerate(table.itertuples(index=False, name=None), start=5):
+        panel = row[0]
+        new_section = i == 5 or panel != previous_panel
+        previous_panel = panel
+        ws.row_dimensions[i].height = 34 if new_section else 26
+        for j, raw_value in enumerate(row, start=1):
+            if pd.isna(raw_value):
+                value = None
+            elif isinstance(raw_value, np.generic):
+                value = raw_value.item()
+            else:
+                value = raw_value
+            cell = ws.cell(row=i, column=j, value=value)
+            cell.font = Font(name="Aptos", size=9, color="1F2937")
+            cell.alignment = Alignment(vertical="center", wrap_text=j in (3, 6, 11))
+            cell.border = Border(bottom=line)
+            if new_section:
+                cell.fill = section_fill
+                if j == 1:
+                    cell.font = Font(name="Aptos", size=9, color="123047", bold=True)
+            if j in (4, 5):
+                cell.number_format = "#,##0"
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    widths = {
+        "A": 15, "B": 23, "C": 42, "D": 15, "E": 20,
+        "F": 38, "G": 18, "H": 19, "I": 16, "J": 14, "K": 55,
+    }
+    for column, width in widths.items():
+        ws.column_dimensions[column].width = width
+    ws.freeze_panes = "A5"
     if len(table):
-        # Convert pandas/numpy scalars to regular Python types for Excel.
-        matrix = [[None if pd.isna(v) else (v.item() if isinstance(v, np.generic) else v)
-                   for v in row] for row in table.itertuples(index=False, name=None)]
-        sheet.get_range_by_indexes(4, 0, len(matrix), len(COLUMNS)).values = matrix
-    sheet.get_range("A1:K1").format = {
-        "fill": "#15324B", "font": {"color": "#FFFFFF", "bold": True, "size": 14},
-        "row_height": 30, "vertical_alignment": "center",
-    }
-    sheet.get_range("A2:K2").format = {
-        "font": {"color": "#39566D", "italic": True, "size": 10},
-        "row_height": 24,
-    }
-    sheet.get_range("A4:K4").format = {
-        "fill": "#DCE8F2", "font": {"bold": True, "color": "#123047"},
-        "row_height": 30, "vertical_alignment": "center", "wrap_text": True,
-    }
-    widths = {"A": 15, "B": 23, "C": 42, "D": 15, "E": 20,
-              "F": 38, "G": 18, "H": 19, "I": 16, "J": 14, "K": 55}
-    end_row = len(table) + 4
-    for col, width in widths.items():
-        sheet.get_range(f"{col}:{col}").format.column_width = width
-    if len(table):
-        body = sheet.get_range(f"A5:K{end_row}")
-        body.format.row_height = 22
-        body.format.vertical_alignment = "center"
-        sheet.get_range(f"K5:K{end_row}").format.wrap_text = True
-        sheet.get_range(f"C5:C{end_row}").format.wrap_text = True
-        sheet.get_range(f"D5:E{end_row}").set_number_format("0")
-        # Light section separators, without altering the underlying values.
-        for i in range(len(table)):
-            if i == 0 or table.iloc[i]["Panel"] != table.iloc[i-1]["Panel"]:
-                sheet.get_range(f"A{i+5}:K{i+5}").format.fill = "#EFF4F8"
-    sheet.freeze_panes.freeze_rows(4)
-    SpreadsheetFile.export_xlsx(wb).save(str(destination))
+        ws.auto_filter.ref = f"A4:K{len(table)+4}"
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.print_title_rows = "1:4"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(destination)
 
 
 def run(settings: Settings) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
