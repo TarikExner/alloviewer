@@ -1,62 +1,3 @@
-/*
- * AlloViewer Well Score Annotator
- * Version 1.3.1 (2026-10-26)
- *
- * PURPOSE
- * -------
- * Score one whole-well TIFF at a time with exactly one ordinal value:
- * 1, 2, 4, 6, 8 or 0.
- *
- * HOW TO START
- * ------------
- * Drag this .ijm file onto Fiji and click Run in the Script Editor.
- * This is a run-once macro. It installs no toolbar tools and makes no
- * permanent changes to Fiji keyboard shortcuts.
- *
- * WORKFLOW
- * --------
- * 1. Choose whether to continue normally, score one specifically selected
- *    incomplete assay, or rebuild the combined CSV from final assay CSVs.
- * 2. Enter a stable annotator ID and choose the assigned annotation pass.
- * 3. Choose one shared result-folder parent used by every annotator.
- * 4. Fiji displays the exact assay name and asks for that assay folder.
- * 5. The macro accepts only a folder with the exact assay name and the exact
- *    expected number of numeric Bild_XXXX.tif files.
- * 6. Images are sorted by the numeric XXXX value and mapped to the fixed
- *    60-well vertical-snake order embedded below.
- * 7. Press 1, 2, 4, 6, 8 or 0 while the scoring image is active. The large
- *    score buttons at the right remain available as a mouse fallback.
- *    One key release or click records the score, saves the draft and advances.
- *
- * PANEL CONTROLS
- * --------------
- * KEYS 1 / 2 / 4 / 6 / 8 / 0    score and advance
- * SCORE 1 / 2 / 4 / 6 / 8 / 0   mouse fallback: score and advance
- * BACK                           reopen the previous well for correction
- * PAUSE                          save draft, close image and stop safely
- *
- * SAFETY
- * ------
- * - Original images and the supplied Frankfurt/Berlin result sheets are
- *   never written to.
- * - A deterministic final CSV is created once per assay and annotation slot.
- *   Existing final CSVs are skipped and never overwritten.
- * - Progress is determined only from per-assay final CSVs. The combined CSV
- *   is never treated as a progress marker and can be rebuilt at any time.
- * - Final and draft filenames deliberately retain the existing "__0" key
- *   used by Fiji/ImageJ 1.54p. This makes earlier annotations resumable and
- *   avoids the version-dependent IJ.checksum result that hid valid files.
- * - Every click is immediately checkpointed to a draft.
- * - Every image window created while preparing a well is tracked and closed
- *   after scoring, BACK, PAUSE or an opening error. Images that were already
- *   open before that well are never closed by this cleanup.
- * - For each center, all macro-created annotation slots reject the same
- *   annotator ID for the same assay, including unfinished drafts.
- * - Every final row records well, image filename, numeric image number,
- *   file size, file modification time, score and timestamps.
- * - Display uses the fixed 0-1023 acquisition range for these 10-bit TIFFs;
- *   there is no per-image auto-normalization that could bias scoring.
- */
 
 var AV_VERSION = "1.3.1";
 var AV_DISPLAY_MIN = 0;
@@ -384,12 +325,7 @@ function loadFrankfurtManifest() {
     setAssay(13, "20251021_24702439",          60, "CDC-PRA", "12", "A1");
     setAssay(14, "20251021_25720330",          60, "CDC-PRA", "50", "poly");
     setAssay(15, "20251022_25720330_+DTT",     60, "CDC-PRA", "0", "negative");
-    // The source sheet contains this physical folder twice, once with PRA 5
-    // and once with PRA 3. It is scored once; both values are retained here
-    // so the later merge must resolve the duplicated source records explicitly.
     setAssay(16, "20251021_25720338",          60, "CDC-PRA", "5|3", "negative");
-    // Existing source rows mark column 10 (F10 through A10) as NA for both
-    // CDC-XM folders, so these two assays intentionally contain 54 images.
     setAssay(17, "20251103_ET173293",          54, "CDC-XM", "NA", "NA");
     setAssay(18, "20251103_ET173293_+DTT",     54, "CDC-XM", "NA", "NA");
     setAssay(19, "20251106_25722169",          60, "CDC-PRA", "0", "negative");
@@ -1022,7 +958,6 @@ function panelActionAt(y) {
 function closeScoreImage() {
     detachScoreInputListeners();
 
-    // During a setup error, collect any image that opened before the error.
     if (AV_OWNED_IMAGE_IDS=="" && AV_IMAGE_IDS_BEFORE!="")
         rememberNewScoreImageIds();
 
@@ -1038,8 +973,6 @@ function closeScoreImage() {
         }
     }
 
-    // Fallback for an unexpected tracking failure: retain the previous
-    // single-image cleanup, but never close a pre-existing image.
     if (AV_IMAGE_ID!=0 && isOpen(AV_IMAGE_ID) &&
         !idCsvContains(AV_IMAGE_IDS_BEFORE, AV_IMAGE_ID)) {
         selectImage(AV_IMAGE_ID);
@@ -1500,10 +1433,6 @@ function directoryName(path) {
 
 
 function assayKey(center, assay) {
-    // Fiji/ImageJ 1.54p returns 0 for the former IJ.checksum string call.
-    // All existing project finals therefore use "__0". Keep that exact,
-    // deterministic convention so progress, resume and combined rebuilds
-    // work on every annotator's existing files.
     return "" + safeComponent(assay) + "__0";
 }
 

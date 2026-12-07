@@ -1,35 +1,3 @@
-/*
- * AlloViewer FP/FN Error Annotator
- * Version 1.0.0 (2026-11-14)
- *
- * Manual review of AlloViewer classification errors on images that already
- * contain the pipeline's segmentation/call outlines. The source image is
- * never changed. This macro records only unambiguous classification errors:
- *
- *   FP = MAGENTA pipeline outline (positive/orange call), but the cell is
- *        truly negative/green
- *   FN = YELLOW pipeline outline (negative/green call), but the cell is
- *        truly positive/orange
- *
- * Ignore cyan uncertain calls, missed/unsegmented cells, and mixed-truth
- * merged clusters for which one pipeline object is only partly correct.
- *
- * CONTROLS WHILE THE IMAGE WINDOW IS ACTIVE
- * -----------------------------------------
- *   Click or drag-release          add FP circle (RED)
- *   Shift + click/drag-release     add FN circle (WHITE)
- *   Option/Alt + click             undo the most recent circle
- *   Hold Space + left-drag         pan the zoomed image
- *   Hold Shift+Option+Space (0.6s) complete image and open next
- *   Hold Option + Space (0.6s)     save draft and pause
- *   Space tap / Shift + Space      no action (safety lock)
- *
- * Each edit is saved immediately as a draft. Completed images receive a
- * per-image error CSV and a per-image summary, including images with zero
- * errors. Circular ROIs may extend beyond an image boundary. Images open
- * maximized at 300% zoom by default. A 6 x 5 coverage reminder reduces the
- * risk of skipping parts of these full-size images.
- */
 
 var AV_VERSION = "1.0.0";
 var AV_MAX_IMAGES = 100000;
@@ -233,8 +201,6 @@ function scanImageTree(directory, relativePrefix) {
 
 function isSupportedImage(name) {
     lowerName = toLowerCase(name);
-    // Explicit checks are intentional. A chained logical expression after a
-    // return statement is evaluated incorrectly by some ImageJ 1 macro builds.
     if (endsWith(lowerName, ".tif")) return 1;
     if (endsWith(lowerName, ".tiff")) return 1;
     if (endsWith(lowerName, ".png")) return 1;
@@ -323,10 +289,6 @@ function annotateCurrentImage() {
         spaceDown = isKeyDown("space");
         if (updateCoverage(mx, my)) AV_FINISH_ARMED = 0;
 
-        // A Space gesture is handled as one unit. Plain Space never advances:
-        // it only supports ImageJ's native Space-drag panning. Finishing and
-        // pausing require a modifier plus a deliberate hold. Consuming the
-        // whole gesture also prevents pan-release becoming an annotation.
         if (spaceDown) {
             shiftedSpace = isKeyDown("shift");
             optionSpace = isKeyDown("alt");
@@ -341,8 +303,6 @@ function annotateCurrentImage() {
                 wait(10);
             }
 
-            // Also consume the end of a drag if Space happened to be released
-            // before the mouse button.
             getCursorLoc(panX, panY, panZ, panFlags);
             while ((panFlags&16)!=0) {
                 spaceWasDragged = 1;
@@ -543,8 +503,6 @@ function circleTop(centerY, diameter) {
 
 
 function centerCloseToImage(centerX, centerY, diameter) {
-    // ImageJ 1.54p's macro language has floor() but no ceil(). Diameter is
-    // always an integer here, so this is the compatible ceiling calculation.
     margin = floor((diameter+1)/2);
     if (centerX < -margin) return 0;
     if (centerY < -margin) return 0;
@@ -586,9 +544,6 @@ function waitUntilMouseAndSpaceReleased() {
 
 
 function applyComfortableZoom() {
-    // Begin from a predictable fit, then use ImageJ's native zoom steps until
-    // the requested magnification is reached. At 300%, an 8 px circle is about
-    // 24 screen pixels across, while ImageJ's Space-drag pans the canvas.
     run("Maximize");
     wait(150);
     run("Scale to Fit");
@@ -630,8 +585,6 @@ function resetAnnotationArrays() {
 function saveDraft() {
     draftText = "roi_x_px\troi_y_px\tdiameter_px\tclass\n";
     for (draftI=0; draftI<AV_COUNT; draftI++) {
-        // Without the leading empty string, ImageJ 1.54p treats this row as
-        // numeric because its first field is the X coordinate and writes NaN.
         draftRow = "" + AV_X[draftI] + "\t" + AV_Y[draftI] + "\t" +
             AV_SIZE[draftI] + "\t" + AV_CLASS[draftI] + "\n";
         draftText = "" + draftText + draftRow;
@@ -690,9 +643,6 @@ function saveCompletedAnnotation() {
             referenceCall = "positive";
         }
 
-        // The explicit empty-string prefix is required by ImageJ 1.54p. With
-        // a string-returning user function as the first term of a += chain,
-        // that interpreter can incorrectly demand a numeric return value.
         rowText = "" + csvQuote(AV_IMAGE_NAME) + "," + csvQuote(AV_IMAGE_REL) + "," +
             (saveI+1) + "," + csvQuote(AV_CLASS[saveI]) + "," +
             csvQuote(pipelineCall) + "," + csvQuote(referenceCall) + "," +
@@ -705,8 +655,6 @@ function saveCompletedAnnotation() {
         csvText = "" + csvText + rowText;
     }
 
-    // Write the image-level row first. The per-image error file remains the
-    // completion marker, so a failed summary write cannot silently mark done.
     if (!saveImageSummary(completedAt)) return 0;
     File.saveString(csvText, AV_FINAL_PATH);
     if (!File.exists(AV_FINAL_PATH)) return 0;
@@ -819,8 +767,6 @@ function numberText(value) {
 
 function timeStamp() {
     getDateAndTime(year, month, dayOfWeek, dayOfMonth, hour, minute, second, msec);
-    // Starting this expression with a number makes ImageJ 1.54p infer a
-    // numeric function return, then fail when the text timestamp is returned.
     stamp = ""+year+"-"+pad2(month+1)+"-"+pad2(dayOfMonth)+" "+
         pad2(hour)+":"+pad2(minute)+":"+pad2(second);
     return stamp;

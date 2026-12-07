@@ -1,37 +1,3 @@
-/*
- * AlloViewer Circular Ground-Truth Annotator
- * Version 2.5.0 (2026-10-30)
- *
- * Reliability-first Fiji/ImageJ macro for manual cell ground truth.
- * There is no installer, no toolbar modification and no LUT manipulation.
- * Drag this file into Fiji and click Run once in the Script Editor.
- *
- * CONTROLS WHILE THE IMAGE WINDOW IS ACTIVE
- * -----------------------------------------
- *   Click or drag-release          add GREEN circular ROI
- *   Shift + click/drag-release     add ORANGE circular ROI
- *   Shift + Option + click/drag    add UNCERTAIN circular ROI
- *   Option/Alt + click             undo the most recent ROI
- *   Hold Space + left-drag         pan the zoomed image
- *   Hold Shift+Option+Space (0.6s) complete image and open next
- *   Hold Option + Space (0.6 s)    save draft and pause
- *   Space tap / Shift + Space      no action (safety lock)
- *
- * A fixed-diameter circle follows the cursor while the mouse button is held.
- * Every edit is immediately saved as a draft. One completed CSV is written
- * per image. Circular ROIs may cross an image boundary; only their visible
- * pixels are used for intensity statistics. Images open maximized at 600%
- * zoom by default. A 3 x 3 coverage reminder helps prevent skipped regions.
- * One image-summary row is also saved for every completed image, including
- * images with zero annotated cells.
- *
- * INTENSITY STATISTICS
- * --------------------
- * For ordinary 24-bit RGB images, the packed red, green and blue values are
- * measured directly. For 8/16/32-bit multichannel images, raw channels 1, 2
- * and 3 are measured independently and written to the red, green and blue
- * columns respectively. Display ranges and LUTs do not change these values.
- */
 
 var AV_VERSION = "2.5.0";
 var AV_MAX_IMAGES = 100000;
@@ -93,8 +59,6 @@ var AV_STAT_B_MIN = NaN;
 var AV_STAT_B_MAX = NaN;
 var AV_STAT_B_SUM = NaN;
 
-// Scratch values populated by computeActiveChannelStatistics(). They are
-// global because ImageJ macro functions cannot return several numeric values.
 var AV_CHANNEL_STAT_N = 0;
 var AV_CHANNEL_STAT_MEAN = NaN;
 var AV_CHANNEL_STAT_SD = NaN;
@@ -156,9 +120,6 @@ function runAnnotator() {
     makeDirectoryIfNeeded(AV_DRAFT_DIR);
     makeDirectoryIfNeeded(AV_SUMMARY_DIR);
 
-    // v2.1.x used a header-only cell CSV for an empty image. Those files are
-    // still valid completion markers. Create a separate image-level summary
-    // for any older completed CSV so empty images survive later combination.
     ensureCompletedImageSummaries();
 
     completed = countCompletedImages();
@@ -256,8 +217,6 @@ function scanImageTree(directory, relativePrefix) {
 
 function isSupportedImage(name) {
     lowerName = toLowerCase(name);
-    // Explicit checks are intentional. A chained logical expression after a
-    // return statement is evaluated incorrectly by some ImageJ 1 macro builds.
     if (endsWith(lowerName, ".tif")) return 1;
     if (endsWith(lowerName, ".tiff")) return 1;
     if (endsWith(lowerName, ".png")) return 1;
@@ -346,10 +305,6 @@ function annotateCurrentImage() {
         spaceDown = isKeyDown("space");
         if (updateCoverage(mx, my)) AV_FINISH_ARMED = 0;
 
-        // A Space gesture is handled as one unit. Plain Space never advances:
-        // it only supports ImageJ's native Space-drag panning. Finishing and
-        // pausing require a modifier plus a deliberate hold. Consuming the
-        // whole gesture also prevents pan-release becoming an annotation.
         if (spaceDown) {
             shiftedSpace = isKeyDown("shift");
             optionSpace = isKeyDown("alt");
@@ -364,8 +319,6 @@ function annotateCurrentImage() {
                 wait(10);
             }
 
-            // Also consume the end of a drag if Space happened to be released
-            // before the mouse button.
             getCursorLoc(panX, panY, panZ, panFlags);
             while ((panFlags&16)!=0) {
                 spaceWasDragged = 1;
@@ -576,8 +529,6 @@ function circleTop(centerY, diameter) {
 
 
 function centerCloseToImage(centerX, centerY, diameter) {
-    // ImageJ 1.54p's macro language has floor() but no ceil(). Diameter is
-    // always an integer here, so this is the compatible ceiling calculation.
     margin = floor((diameter+1)/2);
     if (centerX < -margin) return 0;
     if (centerY < -margin) return 0;
@@ -633,9 +584,6 @@ function waitUntilMouseAndSpaceReleased() {
 
 
 function applyComfortableZoom() {
-    // Begin from a predictable fit, then use ImageJ's native zoom steps until
-    // the requested magnification is reached. At 600%, a 7 px circle is about
-    // 42 screen pixels across, while ImageJ's Space-drag pans the canvas.
     run("Maximize");
     wait(150);
     run("Scale to Fit");
@@ -677,8 +625,6 @@ function resetAnnotationArrays() {
 function saveDraft() {
     draftText = "roi_x_px\troi_y_px\tdiameter_px\tclass\n";
     for (draftI=0; draftI<AV_COUNT; draftI++) {
-        // Without the leading empty string, ImageJ 1.54p treats this row as
-        // numeric because its first field is the X coordinate and writes NaN.
         draftRow = "" + AV_X[draftI] + "\t" + AV_Y[draftI] + "\t" +
             AV_SIZE[draftI] + "\t" + AV_CLASS[draftI] + "\n";
         draftText = "" + draftText + draftRow;
@@ -730,9 +676,6 @@ function saveCompletedAnnotation() {
         centerY = AV_Y[saveI] + AV_SIZE[saveI]/2;
         radius = AV_SIZE[saveI]/2;
 
-        // The explicit empty-string prefix is required by ImageJ 1.54p. With
-        // a string-returning user function as the first term of a += chain,
-        // that interpreter can incorrectly demand a numeric return value.
         rowText = "" + csvQuote(AV_IMAGE_NAME) + "," + csvQuote(AV_IMAGE_REL) + "," +
             (saveI+1) + "," + csvQuote(AV_CLASS[saveI]) + "," +
             csvQuote(AV_ANNOTATOR) + "," + csvQuote("circle") + "," +
@@ -751,8 +694,6 @@ function saveCompletedAnnotation() {
         csvText = "" + csvText + rowText;
     }
 
-    // Write the image-level row first. The per-cell file remains the completion
-    // marker, so a failed summary write can never silently mark an image done.
     if (!saveImageSummary(completedAt)) return 0;
     File.saveString(csvText, AV_FINAL_PATH);
     if (!File.exists(AV_FINAL_PATH)) return 0;
@@ -762,11 +703,6 @@ function saveCompletedAnnotation() {
 
 
 function computeCircleStatistics(left, top, diameter) {
-    // A 24-bit RGB image stores all three colour values in one packed pixel.
-    // A multichannel 8/16/32-bit image instead stores one raw value per
-    // channel. Measuring the active channel three times is essential: copying
-    // one 16-bit value into all colour columns would destroy channel-specific
-    // fluorescence information.
     if (AV_IMAGE_BIT_DEPTH==24) {
         computePackedRgbStatistics(left, top, diameter);
         return;
@@ -808,14 +744,10 @@ function computeCircleStatistics(left, top, diameter) {
             AV_STAT_B_SUM = NaN;
         }
 
-        // Channel selection changes only the view, not source pixels. Restore
-        // the channel that was active when saving began.
         Stack.setChannel(savedChannel);
         return;
     }
 
-    // A true one-channel image is grayscale. Repeating its one raw intensity
-    // in the three legacy colour columns preserves the existing CSV schema.
     computeActiveChannelStatistics(left, top, diameter);
     AV_STAT_N = AV_CHANNEL_STAT_N;
     AV_STAT_R_MEAN = AV_CHANNEL_STAT_MEAN;
@@ -905,9 +837,6 @@ function computePackedRgbStatistics(left, top, diameter) {
             deltaY = pixelY+0.5-exactCenterY;
             if ((deltaX*deltaX + deltaY*deltaY)>(radius*radius)) continue;
 
-            // The full mathematical circle is retained in roi_x/roi_y/size,
-            // but only the visible part has source pixels and can contribute
-            // to intensity statistics.
             if (pixelX<0) continue;
             if (pixelY<0) continue;
             if (pixelX>=AV_IMAGE_WIDTH) continue;
@@ -1036,8 +965,6 @@ function ensureCompletedImageSummaries() {
             if (indexOf(legacyLine, ",\"uncertain\",")>=0) legacyUncertain++;
         }
 
-        // Metadata absent from a header-only v2.1.x CSV is intentionally left
-        // blank instead of inventing an annotator, image geometry or timestamp.
         legacySummary = imageSummaryHeader();
         legacyRow = "" + csvQuote(File.getName(AV_IMAGE_PATHS[legacyI])) + "," +
             csvQuote(AV_IMAGE_RELS[legacyI]) + "," + csvQuote("") + "," +
@@ -1089,8 +1016,6 @@ function numberText(value) {
 
 function timeStamp() {
     getDateAndTime(year, month, dayOfWeek, dayOfMonth, hour, minute, second, msec);
-    // Starting this expression with a number makes ImageJ 1.54p infer a
-    // numeric function return, then fail when the text timestamp is returned.
     stamp = ""+year+"-"+pad2(month+1)+"-"+pad2(dayOfMonth)+" "+
         pad2(hour)+":"+pad2(minute)+":"+pad2(second);
     return stamp;
