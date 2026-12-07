@@ -522,7 +522,7 @@ def figure_SIM_generation(
                 "cell_diameter": [4.0, 8.0, 12.0, 15.0],
                 "cell_axis_jitter": [0.00, 0.15, 0.35, 0.55],
                 "color_jitter": [0.00, 0.05, 0.12, 0.25],
-                "sigma_in": [(0.02, 0.02), (0.4, 0.46), (1.0, 1.0), (2.0, 2.0)],
+                "sigma_in": [(0.02, 0.02), (0.4, 0.4), (1.0, 1.0), (2.0, 2.0)],
             },
             base_overrides=_merge_overrides(
                 base_clean,
