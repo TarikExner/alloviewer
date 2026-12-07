@@ -504,7 +504,7 @@ def _generate_main_figure(
 
         orig_hist = fig.add_subplot(fig_sgs[1, 0])
         plot_rgb_histogram(orig_hist, sim_img)
-        orig_hist.set_title(f"{cfg.PHONE_DICT['Simulated']} histogram\n", fontsize=cfg.TITLE_SIZE)
+        orig_hist.set_title(f"{cfg.PHONE_DICT['Simulated']} histogram", fontsize=cfg.TITLE_SIZE)
 
         mic_hist = fig.add_subplot(fig_sgs[1, 1])
         plot_rgb_histogram(mic_hist, mic_img)
