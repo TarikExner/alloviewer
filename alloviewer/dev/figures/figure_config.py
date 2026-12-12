@@ -1,3 +1,4 @@
+"""Define shared figure dimensions, fonts, colors and labels."""
 AXIS_LABEL_SIZE = 6
 TITLE_SIZE = 8
 UMAP_LABEL_SIZE = 6

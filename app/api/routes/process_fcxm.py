@@ -1,3 +1,4 @@
+"""Start flow crossmatch jobs and serve progress, results and reports."""
 from __future__ import annotations
 
 import logging
@@ -15,15 +16,14 @@ from alloviewer.flow_cytometry.pdf_report import (
 from alloviewer.flow_cytometry.plots import (
     build_results_response_from_cache,
 )
-
 from app.models import (
+    FcsDisplayNamesRequest,
+    FcsDisplayNamesResponse,
     FCXMResultsRequest,
     FCXMResultsResponse,
     FCXMRunProgressResponse,
     FCXMRunRequest,
     FCXMRunStartResponse,
-    FcsDisplayNamesRequest,
-    FcsDisplayNamesResponse,
 )
 from app.services.fcxm_cache_storage import (
     load_fcxm_plot_cache,
@@ -45,7 +45,6 @@ from app.services.job_state import (
 )
 from app.workers.tasks_fcxm import run_fcxm_job_task
 
-
 logger = logging.getLogger(__name__)
 
 router = APIRouter(
@@ -57,6 +56,23 @@ router = APIRouter(
 def _require_fcxm_job(
     job_id: str,
 ) -> dict[str, Any]:
+    """Require an existing FCXM job and map lookup errors to HTTP errors.
+
+    Parameters
+    ----------
+    job_id : str
+        UUID string identifying the job within the configured data directory.
+
+    Returns
+    -------
+    dict[str, Any]
+        Metadata for an existing FCXM job.
+
+    Raises
+    ------
+    HTTPException
+        HTTP 404 for a missing job or 409 for an incompatible job type.
+    """
     try:
         return require_job_type(
             job_id,
@@ -77,6 +93,18 @@ def _require_fcxm_job(
 def _norm_path(
     value: str | Path,
 ) -> str:
+    """Resolve a path and normalize its case and separators for comparison.
+
+    Parameters
+    ----------
+    value : str | Path
+        Input value to validate, convert, or format as specified by this helper.
+
+    Returns
+    -------
+    str
+        Normalized path for matching uploaded files and cache entries.
+    """
     return os.path.normcase(
         os.path.normpath(
             str(Path(value).resolve())
@@ -87,6 +115,18 @@ def _norm_path(
 def _safe_decode(
     value: Any,
 ) -> str:
+    """Decode metadata bytes or strip a string representation.
+
+    Parameters
+    ----------
+    value : Any
+        Input value to validate, convert, or format as specified by this helper.
+
+    Returns
+    -------
+    str
+        Decoded and trimmed metadata text, or an empty string for None.
+    """
     if value is None:
         return ""
 
@@ -113,6 +153,18 @@ def _safe_decode(
 def _normalize_meta_key(
     key: Any,
 ) -> str:
+    """Normalize metadata key case, whitespace, underscores, and hyphens.
+
+    Parameters
+    ----------
+    key : Any
+        Mapping key or attribute name selected by the helper.
+
+    Returns
+    -------
+    str
+        Canonical key for matching metadata fields across naming conventions.
+    """
     return (
         str(key)
         .strip()
@@ -126,6 +178,20 @@ def _extract_tube_name_from_meta(
     metadata: dict[Any, Any],
     fallback: str,
 ) -> str:
+    """Select the first nonempty tube or sample name from known FCS keys.
+
+    Parameters
+    ----------
+    metadata : dict[Any, Any]
+        Metadata mapping read from the source file or job record.
+    fallback : str
+        Value returned when no usable metadata value is found.
+
+    Returns
+    -------
+    str
+        The first nonempty tube or sample name from known FCS keys.
+    """
     if not metadata:
         return fallback
 
@@ -168,6 +234,18 @@ def _extract_tube_name_from_meta(
 def _read_fcs_metadata(
     path: Path,
 ) -> dict[Any, Any]:
+    """Read the TEXT metadata mapping from an FCS file using FlowIO.
+
+    Parameters
+    ----------
+    path : Path
+        Filesystem path of the file or directory processed by this helper.
+
+    Returns
+    -------
+    dict[Any, Any]
+        The TEXT metadata mapping from an FCS file using FlowIO.
+    """
     from flowio import FlowData
 
     flow_data = FlowData(
@@ -189,6 +267,25 @@ def _resolve_fcs_upload_path(
     job_id: str,
     filename: str,
 ) -> Path:
+    """Resolve an existing .fcs file within the job's FCS upload folder.
+
+    Parameters
+    ----------
+    job_id : str
+        UUID string identifying the job within the configured data directory.
+    filename : str
+        Name or path of the file selected by this operation.
+
+    Returns
+    -------
+    Path
+        Resolved path to an existing FCS file in the job uploads.
+
+    Raises
+    ------
+    HTTPException
+        HTTP 400 for an invalid or missing file, or 415 for a non-FCS extension.
+    """
     paths = get_job_paths(job_id)
 
     try:
@@ -239,6 +336,18 @@ def _resolve_fcs_upload_path(
 def _collect_request_filenames(
     request_dict: dict[str, Any],
 ) -> list[str]:
+    """Collect nonempty sample file paths in request order.
+
+    Parameters
+    ----------
+    request_dict : dict[str, Any]
+        FCXM request mapping with panel rows and sample file paths.
+
+    Returns
+    -------
+    list[str]
+        Nonempty sample file paths in request order.
+    """
     filenames: list[str] = []
 
     for sample in request_dict.get(
@@ -262,6 +371,26 @@ def _validate_request_files(
     job_id: str,
     request_dict: dict[str, Any],
 ) -> list[str]:
+    """Require a nonempty FCS file list and validate each uploaded path.
+
+    Parameters
+    ----------
+    job_id : str
+        UUID string identifying the job within the configured data directory.
+    request_dict : dict[str, Any]
+        FCXM request mapping with panel rows and sample file paths.
+
+    Returns
+    -------
+    list[str]
+        Requested filenames after all paths have passed validation.
+
+    Raises
+    ------
+    HTTPException
+        HTTP 400 if the request contains no FCS files or a path is invalid; 415 for an
+        unsupported extension.
+    """
     filenames = _collect_request_filenames(
         request_dict
     )
@@ -289,6 +418,25 @@ def _find_plot_cache_key(
     cache: dict[Any, Any],
     resolved_path: Path,
 ) -> str:
+    """Match a cache key by normalized absolute path or unique basename.
+
+    Parameters
+    ----------
+    cache : dict[Any, Any]
+        Mapping of cached per-file FCXM plotting data.
+    resolved_path : Path
+        Resolved path of the selected FCS file.
+
+    Returns
+    -------
+    str
+        Matching key from the cache, using a unique basename as a fallback.
+
+    Raises
+    ------
+    HTTPException
+        HTTP 404 if there is no unique matching cache entry.
+    """
     expected = _norm_path(
         resolved_path
     )
@@ -334,6 +482,13 @@ def _find_plot_cache_key(
 def _clear_previous_outputs(
     job_id: str,
 ) -> None:
+    """Delete prior result, plot-cache, PDF, and Redis state for an FCXM run.
+
+    Parameters
+    ----------
+    job_id : str
+        UUID string identifying the job within the configured data directory.
+    """
     paths = get_job_paths(
         job_id,
         create=True,
@@ -360,6 +515,20 @@ async def fcxm_fcs_display_names(
     job_id: str,
     req: FcsDisplayNamesRequest,
 ):
+    """Build display names from filenames or FCS tube metadata.
+
+    Parameters
+    ----------
+    job_id : str
+        UUID string identifying the job within the configured data directory.
+    req : FcsDisplayNamesRequest
+        Validated request model containing the fields for this endpoint.
+
+    Returns
+    -------
+    FcsDisplayNamesResponse
+        Mapping of requested paths to display names.
+    """
     _require_fcxm_job(job_id)
 
     names: dict[str, str] = {}
@@ -416,6 +585,30 @@ async def fcxm_run(
     job_id: str,
     req: FCXMRunRequest,
 ):
+    """Validate and persist an FCXM request, then enqueue its worker task.
+
+    Parameters
+    ----------
+    job_id : str
+        UUID string identifying the job within the configured data directory.
+    req : FCXMRunRequest
+        Validated request model containing the fields for this endpoint.
+
+    Returns
+    -------
+    FCXMRunStartResponse
+        Identifier of the queued job.
+
+    Raises
+    ------
+    HTTPException
+        HTTP 409 for an active or completed job, or 503 if submission to the worker
+        queue fails.
+
+    Notes
+    -----
+    Queued, running, and completed jobs cannot be submitted again. Earlier outputs are cleared before queuing. Queue failure is recorded in job state and reported as HTTP 503.
+    """
     job = _require_fcxm_job(
         job_id
     )
@@ -548,6 +741,23 @@ async def fcxm_run(
 async def fcxm_run_progress(
     job_id: str,
 ):
+    """Return current FCXM progress, result, and failure details.
+
+    Parameters
+    ----------
+    job_id : str
+        UUID string identifying the job within the configured data directory.
+
+    Returns
+    -------
+    dict
+        Progress, result, and error fields for the job.
+
+    Raises
+    ------
+    HTTPException
+        HTTP 404 if progress data are missing.
+    """
     _require_fcxm_job(job_id)
 
     progress = get_fcxm_progress(
@@ -619,6 +829,26 @@ async def fcxm_results(
     job_id: str,
     req: FCXMResultsRequest,
 ):
+    """Build gate plots and metrics from the completed job's plot cache.
+
+    Parameters
+    ----------
+    job_id : str
+        UUID string identifying the job within the configured data directory.
+    req : FCXMResultsRequest
+        Validated request model containing the fields for this endpoint.
+
+    Returns
+    -------
+    FCXMResultsResponse
+        Gate plots and metrics for the selected file.
+
+    Raises
+    ------
+    HTTPException
+        HTTP 404 for a missing job or cache, 409 for an unfinished analysis or 500 for
+        an unreadable cache.
+    """
     _require_fcxm_job(job_id)
 
     progress = get_fcxm_progress(
@@ -693,6 +923,28 @@ async def fcxm_summary_pdf(
     positivity_metric: str | None = None,
     positivity_threshold: float | None = None,
 ):
+    """Generate and return an FCXM summary PDF for a completed job.
+
+    Parameters
+    ----------
+    job_id : str
+        UUID string identifying the job within the configured data directory.
+    positivity_metric : str | None
+        Metric used to label an FCXM result as positive. Default is ``None``.
+    positivity_threshold : float | None
+        Positive-call cutoff in the units of the selected assay metric. Default is ``None``.
+
+    Returns
+    -------
+    Response
+        PDF bytes with an attachment filename.
+
+    Raises
+    ------
+    HTTPException
+        HTTP 404 for missing job data, 409 for an unfinished analysis or 500 if
+        loading the cache or writing the PDF fails.
+    """
     _require_fcxm_job(job_id)
 
     progress = get_fcxm_progress(

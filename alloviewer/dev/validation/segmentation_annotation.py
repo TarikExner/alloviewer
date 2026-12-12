@@ -1,17 +1,18 @@
+"""Select disagreements between human scores and export cell outlines for review."""
 from __future__ import annotations
 
 import csv
 import re
 from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 import cv2
 import numpy as np
 import pandas as pd
 from scipy import ndimage as ndi
-
 
 SCORES = frozenset({1, 2, 4, 6, 8})
 IDENTITY = ("Folder", "well", "image_name", "role")
@@ -38,7 +39,34 @@ DEFAULT_COLORS = {
 
 @dataclass
 class AnnotationConfig:
-    """Settings for rendering and production-cell classification."""
+    """Configure classification and TIFF rendering for disagreement review.
+
+    Attributes
+    ----------
+    outline_width : int, optional
+        Thickness of the instance borders in pixels. Default is ``2``.
+    colors_rgb : Mapping[str, tuple[int, int, int]], optional
+        RGB triples for positive, negative and uncertain outlines.
+    classifier_margin : float, optional
+        Nonnegative decision margin for the three-way classifier. Default is ``1.0``.
+    qc : bool, optional
+        Apply the optional quality checks to segmentation results. Default is
+        ``False``.
+    unet_config : dict[str, Any] | None, optional
+        UNet inference options, or None for the pipeline settings. Default is
+        ``None``.
+    verify_tiff : bool, optional
+        Read back written TIFFs to verify the saved pixels. Default is ``True``.
+    overwrite : bool, optional
+        Allow replacement of existing output files. Default is ``False``.
+    render_mode : str, optional
+        Use review_8bit for display or native to keep the input bit depth. Default is
+        ``'review_8bit'``.
+    display_percentile : float, optional
+        Percentile of nonzero values used to set the white level. Default is ``99.7``.
+    display_gamma : float, optional
+        Positive exponent applied after intensity scaling. Default is ``1.0``.
+    """
 
     outline_width: int = 2
     colors_rgb: Mapping[str, tuple[int, int, int]] = field(
@@ -56,6 +84,13 @@ class AnnotationConfig:
     display_gamma: float = 1.0
 
     def __post_init__(self) -> None:
+        """Validate the outline, palette, display and classification settings.
+
+        Raises
+        ------
+        ValueError
+            A rendering option, margin or color definition is invalid.
+        """
         if self.outline_width < 1:
             raise ValueError("outline_width must be >= 1")
         if self.render_mode not in {"review_8bit", "native"}:
@@ -74,6 +109,26 @@ class AnnotationConfig:
 
 
 def _component(value: Any, name: str) -> str:
+    """Check that a value is a single nonempty path component.
+
+    Parameters
+    ----------
+    value : Any
+        Proposed path component.
+    name : str
+        Field name for a validation error.
+
+    Returns
+    -------
+    str
+        Stripped component for use in a path.
+
+    Raises
+    ------
+    ValueError
+        The component is empty, denotes a relative directory or contains a forbidden
+        character.
+    """
     text = str(value).strip()
     if not text or text in {".", ".."} or any(x in text for x in ("/", "\\", ":", "\x00")):
         raise ValueError(f"Unsafe {name}: {text!r}")
@@ -81,6 +136,23 @@ def _component(value: Any, name: str) -> str:
 
 
 def _valid_score(raw: str) -> int:
+    """Check an ordinal CDC score against the allowed values.
+
+    Parameters
+    ----------
+    raw : str
+        Score text to parse.
+
+    Returns
+    -------
+    int
+        Finite integer score in the accepted set.
+
+    Raises
+    ------
+    ValueError
+        The input does not represent a valid integral score.
+    """
     value = float(raw)
     if not np.isfinite(value) or int(value) != value or int(value) not in SCORES:
         raise ValueError(f"Invalid CDC score: {raw!r}")
@@ -88,13 +160,25 @@ def _valid_score(raw: str) -> int:
 
 
 def _review_pra_layout(center: str) -> tuple[dict[str, str], list[str]]:
-    """Use the canonical PRA acquisition order with the corrected PC layout.
+    """Build the review layout with the corrected positive control.
 
+    Parameters
+    ----------
+    center : str
+        Site identifier used to select the layout or source root.
+
+    Returns
+    -------
+    tuple[dict[str, str], list[str]]
+        Well roles and the expected acquisition order.
+
+    Notes
+    -----
     The existing PRA_GENERIC_LAYOUT incorrectly labels B10 as a second
     positive control. In the reviewed experiments A10 is the *only* PC; B10
     is treated as a sample. Do not mutate the global production constant.
     """
-    from ...image_analysis.utils import PRA_GENERIC_LAYOUT, PRA_GENERIC_IMAGE_ORDER
+    from ...image_analysis.utils import PRA_GENERIC_IMAGE_ORDER, PRA_GENERIC_LAYOUT
 
     roles = dict(PRA_GENERIC_LAYOUT.wells)
     order = list(PRA_GENERIC_IMAGE_ORDER)
@@ -117,12 +201,33 @@ def _review_pra_layout(center: str) -> tuple[dict[str, str], list[str]]:
 def _validate_acquisition_order(
     run_wells: Mapping[str, Mapping[str, str]], order: Sequence[str]
 ) -> None:
-    """Verify the existing per-image well mapping for complete 60-image runs.
+    """Check the well mapping for complete 60-image runs.
 
+    Parameters
+    ----------
+    run_wells : Mapping[str, Mapping[str, str]]
+        Run identifiers mapped to image names and assigned wells.
+    order : Sequence[str]
+        Expected sequence of well identifiers.
+
+    Notes
+    -----
     This checks, but does not rewrite, the snake-shaped acquisition order.
     For incomplete runs it retains the explicit CSV well IDs.
     """
     def natural_key(name: str):
+        """Split a filename into numeric and case-insensitive text sort keys.
+
+        Parameters
+        ----------
+        name : str
+            Image filename.
+
+        Returns
+        -------
+        tuple
+            Tagged parts that sort digit runs by their integer values.
+        """
         return tuple((0, int(part)) if part.isdigit() else (1, part.lower())
                      for part in re.split(r"(\d+)", name))
 
@@ -131,7 +236,7 @@ def _validate_acquisition_order(
             continue
         observed = [images[name] for name in sorted(images, key=natural_key)]
         if observed != list(order):
-            first = next(i for i, (a, b) in enumerate(zip(observed, order), 1) if a != b)
+            first = next(i for i, (a, b) in enumerate(zip(observed, order, strict=False), 1) if a != b)
             raise ValueError(
                 f"{folder}: image-to-well mapping disagrees with PRA_GENERIC_IMAGE_ORDER "
                 f"at acquisition position {first}: CSV={observed[first-1]}, "
@@ -140,7 +245,22 @@ def _validate_acquisition_order(
 
 
 def _read_center(csv_path: str | Path, center: str, expected_n: int):
-    """Return disagreement cases, rejected records, and corrected run controls."""
+    """Group one site's scores and separate unusable observations.
+
+    Parameters
+    ----------
+    csv_path : str | Path
+        Source CSV with image identifiers and annotator scores.
+    center : str
+        Site identifier used to select the layout or source root.
+    expected_n : int
+        Number of annotators required for a complete group.
+
+    Returns
+    -------
+    tuple
+        Cases, rejected records and controls by run.
+    """
     csv_path = Path(csv_path)
     if not csv_path.is_file():
         raise FileNotFoundError(csv_path)
@@ -202,7 +322,7 @@ def _read_center(csv_path: str | Path, center: str, expected_n: int):
             f"{annot}:{'|'.join(sorted(values))}"
             for annot, values in sorted(by_annotator.items())
         )
-        base = {"center": center, **dict(zip(IDENTITY, key)), "annotator_scores": recorded}
+        base = {"center": center, **dict(zip(IDENTITY, key, strict=False)), "annotator_scores": recorded}
         if set(by_annotator) != expected or any(len(v) != 1 for v in by_annotator.values()):
             issues.append({**base, "reason": "missing_or_conflicting_annotations"})
             continue
@@ -236,8 +356,22 @@ def find_disagreements(
     berlin_csv: str | Path,
     frankfurt_csv: str | Path,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, dict[str, dict[str, set[str]]]]]:
-    """Find all valid discordant images; return (cases, issues, controls).
+    """Combine valid human score disagreements from both sites.
 
+    Parameters
+    ----------
+    berlin_csv : str | Path
+        Berlin score file.
+    frankfurt_csv : str | Path
+        Frankfurt score file.
+
+    Returns
+    -------
+    tuple[pandas.DataFrame, pandas.DataFrame, dict[str, dict[str, dict[str, set[str]]]]]
+        Case and issue tables, then the control map by site and run.
+
+    Notes
+    -----
     The returned ``controls`` mapping has the form
     ``controls[center][Folder]['positive'|'negative'] -> set[image_name]``.
     Roles come from a corrected PRA layout: A10 is the only positive control;
@@ -263,8 +397,30 @@ def prepare_review_image(
     percentile: float = 99.7,
     gamma: float = 1.0,
 ) -> tuple[np.ndarray, float]:
-    """Make an RGB uint8 view of a dark uint8/uint16 microscopy image.
+    """Scale microscopy data to an eight-bit RGB display using a shared white point.
 
+    Parameters
+    ----------
+    image_rgb : numpy.ndarray
+        RGB image with height, width and channel axes.
+    percentile : float, optional
+        Percentile of nonzero intensities used as the white level. Default is
+        ``99.7``.
+    gamma : float, optional
+        Display exponent; a value below one brightens dim signals. Default is ``1.0``.
+
+    Returns
+    -------
+    tuple[numpy.ndarray, float]
+        Display image and the white level used for all channels.
+
+    Raises
+    ------
+    ValueError
+        The image, percentile or gamma does not meet the display requirements.
+
+    Notes
+    -----
     Uses a SINGLE scale factor for all RGB channels, rather than separate
     channel normalization, to avoid changing the relative red/green signals.
     A global brightness level is estimated only from nonblack pixels so that
@@ -303,8 +459,29 @@ def draw_cell_outlines(
     outline_width: int = 2,
     colors_rgb: Mapping[str, tuple[int, int, int]] | None = None,
 ) -> np.ndarray:
-    """Draw per-instance, class-colored borders over the *original* RGB pixels.
+    """Draw class-specific borders on a copy of the input image.
 
+    Parameters
+    ----------
+    image_rgb : numpy.ndarray
+        RGB image with height, width and channel axes.
+    instance_labels : numpy.ndarray
+        Integer label grid aligned with the RGB image.
+    rois : Sequence[Any]
+        Classified cell records corresponding to the instance labels.
+    outline_width : int, optional
+        Thickness of the instance borders in pixels. Default is ``2``.
+    colors_rgb : Mapping[str, tuple[int, int, int]] | None, optional
+        RGB triples for positive, negative and uncertain outlines. Default is
+        ``None``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Outlined RGB image with the source dtype.
+
+    Notes
+    -----
     Returns an RGB array with the same shape and dtype (uint8/uint16) as input.
     Non-border pixels are unchanged; the array passed in is not mutated.
     ``roi_id`` must match the actual instance label, not a list position.
@@ -348,7 +525,22 @@ def draw_cell_outlines(
 
 
 def save_annotated_tiff(path: str | Path, image_rgb: np.ndarray, *, verify: bool = True):
-    """Write uint8/uint16 RGB TIFF without rescaling or lossy compression."""
+    """Write an RGB TIFF with optional read-back verification.
+
+    Parameters
+    ----------
+    path : str | Path
+        Destination TIFF path.
+    image_rgb : numpy.ndarray
+        RGB image with height, width and channel axes.
+    verify : bool, optional
+        Compare the saved pixels with the input after writing. Default is ``True``.
+
+    Returns
+    -------
+    pathlib.Path
+        Path of the saved TIFF.
+    """
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     tmp = destination.with_name(destination.stem + ".partial.tif")
@@ -357,11 +549,11 @@ def save_annotated_tiff(path: str | Path, image_rgb: np.ndarray, *, verify: bool
               if hasattr(cv2, "IMWRITE_TIFF_COMPRESSION") else [])
     try:
         if not cv2.imwrite(str(tmp), bgr, params):
-            raise IOError(f"Cannot write TIFF: {tmp}")
+            raise OSError(f"Cannot write TIFF: {tmp}")
         if verify:
             read_back = cv2.imread(str(tmp), cv2.IMREAD_UNCHANGED)
             if read_back is None or read_back.dtype != bgr.dtype or not np.array_equal(read_back, bgr):
-                raise IOError(f"TIFF pixel/depth verification failed: {tmp}")
+                raise OSError(f"TIFF pixel/depth verification failed: {tmp}")
         tmp.replace(destination)
     finally:
         if tmp.exists():
@@ -370,7 +562,18 @@ def save_annotated_tiff(path: str | Path, image_rgb: np.ndarray, *, verify: bool
 
 
 def _scaled_and_raw(path: Path):
-    """Apply the exact scale=True image preprocessing used by the app pipeline."""
+    """Load a source image in its native and pipeline-scaled forms.
+
+    Parameters
+    ----------
+    path : Path
+        Image file path.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        Unscaled RGB image followed by the scaled input.
+    """
     from ...image_analysis.io.io import load_image, scale_image
 
     raw, report = load_image(path, scale=False, as_chw=False)
@@ -381,9 +584,24 @@ def _scaled_and_raw(path: Path):
 
 
 def _segment_extract(path: Path, segmenter: Any, qc: bool):
-    """Reuse pipeline segmentation + optional QC + RGB ROI extraction."""
-    from ...image_analysis.pipeline import _extract_roi_from_image
+    """Segment the source image and extract per-cell measurements.
+
+    Parameters
+    ----------
+    path : Path
+        Image file path.
+    segmenter : Any
+        UNet inference engine for the source images.
+    qc : bool
+        Apply the optional quality checks to segmentation results.
+
+    Returns
+    -------
+    tuple
+        Raw RGB image, instance labels and a list of ROI attribute mappings.
+    """
     from ...image_analysis.extractor import RGBExtractor
+    from ...image_analysis.pipeline import _extract_roi_from_image
     from ...image_analysis.qc import QCMonitor
 
     raw, scaled = _scaled_and_raw(path)
@@ -402,6 +620,29 @@ def _segment_extract(path: Path, segmenter: Any, qc: bool):
 
 
 def _path(roots: Mapping[str, str | Path], center: str, folder: str, name: str) -> Path:
+    """Resolve an image below its configured site directory.
+
+    Parameters
+    ----------
+    roots : Mapping[str, str | Path]
+        Image directories keyed by site.
+    center : str
+        Site identifier used to select the layout or source root.
+    folder : str
+        Experiment folder within the site directory.
+    name : str
+        Image filename.
+
+    Returns
+    -------
+    Path
+        Absolute path checked against the site root.
+
+    Raises
+    ------
+    ValueError
+        A component is invalid or the resolved path leaves the site root.
+    """
     root = Path(roots[center]).expanduser().resolve()
     candidate = (root / _component(folder, "Folder") / _component(name, "image_name")).resolve()
     if not candidate.is_relative_to(root):
@@ -413,7 +654,28 @@ def _calibrate_run(
     center: str, folder: str, control_map: Mapping[str, Any],
     roots: Mapping[str, str | Path], segmenter: Any, qc: bool,
 ) -> dict[str, Any]:
-    """Fit the production 2D Gaussian using A10 PC and A1/B1 NC wells."""
+    """Fit the Gaussian calibrator with the run's positive and negative controls.
+
+    Parameters
+    ----------
+    center : str
+        Site identifier used to select the layout or source root.
+    folder : str
+        Experiment folder within the site directory.
+    control_map : Mapping[str, Any]
+        Positive and negative control filenames for calibration.
+    roots : Mapping[str, str | Path]
+        Image directories keyed by site.
+    segmenter : Any
+        UNet inference engine for the source images.
+    qc : bool
+        Apply the optional quality checks to segmentation results.
+
+    Returns
+    -------
+    dict[str, Any]
+        Calibration parameters from the control wells.
+    """
     from ...image_analysis.calibrators import PCNCGaussian2DCalibrator
 
     pc_wells, nc_wells = [], []
@@ -433,8 +695,20 @@ def _calibrate_run(
 
 
 def _make_segmenter(unet_config: dict[str, Any] | None):
-    """Load the same checkpoint/config as the production image-analysis pipeline."""
+    """Load the configured UNet inference engine.
+
+    Parameters
+    ----------
+    unet_config : dict[str, Any] | None
+        UNet inference options, or None for the pipeline settings.
+
+    Returns
+    -------
+    SegmenterUNetInference
+        Segmenter constructed from the selected settings.
+    """
     import copy
+
     from ...image_analysis.config import INSTANCE_CONFIG, UNET_CONFIG
     from ...image_analysis.segmenter import SegmenterUNetInference
 
@@ -444,6 +718,15 @@ def _make_segmenter(unet_config: dict[str, Any] | None):
 
 
 def _write_table(path: Path, table: pd.DataFrame) -> None:
+    """Create parent directories and save the table as CSV without an index.
+
+    Parameters
+    ----------
+    path : Path
+        Destination CSV path.
+    table : pandas.DataFrame
+        Rows and columns to write.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     table.to_csv(path, index=False)
 
@@ -458,30 +741,29 @@ def annotate_disagreements(
     limit_per_center: int | None = None,
     segmenter: Any | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Classify disagreeing images, save outlined TIFFs and review CSVs.
+    """Classify cells in selected images and export TIFFs and review tables.
 
     Parameters
     ----------
-    cases
-        Output of ``find_disagreements``. Includes all three-way splits.
-    controls
-        Original complete PC and NC well list from ``find_disagreements``.
-    roots
-        ``{'Berlin': Path(...), 'Frankfurt': Path(...)}``.
-    output_dir
-        Export root. Creates ``Berlin/`` and ``Frankfurt/`` folders.
-    config
-        Outline color/width, classifier margin, QC and model settings.
-    limit_per_center
-        Use 1-3 for first notebook test; None processes every disagreement.
-    segmenter
-        Optional preloaded segmenter (also useful for unit tests).
+    cases : pandas.DataFrame
+        Selected disagreement records to review.
+    controls : Mapping[str, Mapping[str, Mapping[str, set[str]]]]
+        Full control image sets by site and run.
+    roots : Mapping[str, str | Path]
+        Image directories keyed by site.
+    output_dir : str | Path
+        Root for exported images and review tables.
+    config : AnnotationConfig | None, optional
+        Rendering, classification and segmentation settings. Default is ``None``.
+    limit_per_center : int | None, optional
+        Optional cap on reviewed images at each site. Default is ``None``.
+    segmenter : Any | None, optional
+        UNet inference engine for the source images. Default is ``None``.
 
     Returns
     -------
-    images, cells : pandas.DataFrame
-        ``images`` describes every exported TIFF; ``cells`` is a row per
-        classified ROI with blank ``reviewed_label``/``review_notes`` columns.
+    tuple[pandas.DataFrame, pandas.DataFrame]
+        Image manifest and per-cell classification table with fields for review.
     """
     from ...image_analysis.classifiers import ROIClassifierGaussian2D3Way
 
@@ -591,8 +873,33 @@ def export_review_overlays_from_existing(
     verify_tiff: bool = True,
     overwrite: bool = False,
 ) -> pd.DataFrame:
-    """Turn existing native outlined 16-bit TIFFs into viewable RGB TIFFs.
+    """Convert existing outlined TIFFs to display images without rerunning inference.
 
+    Parameters
+    ----------
+    image_manifest : str | Path
+        CSV describing the existing outlined images.
+    output_dir : str | Path
+        Root for exported images and review tables.
+    display_percentile : float, optional
+        Percentile of nonzero values used to set the white level. Default is ``99.7``.
+    display_gamma : float, optional
+        Positive exponent applied after intensity scaling. Default is ``1.0``.
+    outline_colors_rgb : Mapping[str, tuple[int, int, int]] | None, optional
+        Outline palette used when interpreting the source overlays. Default is
+        ``None``.
+    verify_tiff : bool, optional
+        Read back written TIFFs to verify the saved pixels. Default is ``True``.
+    overwrite : bool, optional
+        Allow replacement of existing output files. Default is ``False``.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Manifest of review image outputs.
+
+    Notes
+    -----
     This avoids re-running segmentation, control calibration, or classification.
     Reconstructs the outlines by finding the exact RGB drawing colors in the
     previous native TIFF. The source TIFF is used for the display base; it is

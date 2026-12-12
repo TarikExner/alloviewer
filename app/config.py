@@ -1,3 +1,4 @@
+"""Define file limits, supported extensions and cleanup timing."""
 MAX_THUMB_SIZE = 512
 MAX_FILE_SIZE_MB = 100
 

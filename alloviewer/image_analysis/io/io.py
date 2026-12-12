@@ -1,7 +1,8 @@
+"""Read microscopy images from files and streams with bit-depth-aware scaling."""
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any
 
 import cv2
 import numpy as np
@@ -20,7 +21,7 @@ def infer_bit_depth_and_normalize_scale(
     report: LoadReport,
     *,
     fast: bool = True,
-) -> Tuple[np.ndarray, Optional[int]]:
+) -> tuple[np.ndarray, int | None]:
     """Infer image bit depth and scale image data to ``float32`` in ``[0, 1]``.
 
     Parameters
@@ -329,9 +330,9 @@ def open_image(
     source: SourceType,
     *,
     page: int = 0,
-    base_dir: Optional[Union[str, Path]] = None,
-    max_mp: Optional[float] = 200.0,
-) -> Tuple[np.ndarray, LoadReport]:
+    base_dir: str | Path | None = None,
+    max_mp: float | None = 200.0,
+) -> tuple[np.ndarray, LoadReport]:
     """Open an image with OpenCV without scaling or channel normalization.
 
     Parameters
@@ -342,7 +343,7 @@ def open_image(
     page : int, optional
         Page index for multi-page TIFF files on disk. The default is ``0``.
     base_dir : str or pathlib.Path or None, optional
-        Optional root directory used to resolve relative paths.
+        Optional root directory used to resolve relative paths. Default is ``None``.
     max_mp : float or None, optional
         Maximum allowed image size in megapixels. If ``None``, no size check is
         applied. The default is ``200.0``.
@@ -408,10 +409,10 @@ def open_image(
 
 def scale_image(
     arr: np.ndarray,
-    report: Optional[LoadReport] = None,
+    report: LoadReport | None = None,
     *,
     fast: bool = False,
-) -> Tuple[np.ndarray, LoadReport]:
+) -> tuple[np.ndarray, LoadReport]:
     """Scale a raw image array to ``float32`` in ``[0, 1]``.
 
     Parameters
@@ -419,7 +420,8 @@ def scale_image(
     arr : numpy.ndarray
         Raw image array.
     report : LoadReport or None, optional
-        Existing load report to update. If ``None``, a new report is created.
+        Existing load report to update. If ``None``, a new report is created. Default is
+        ``None``.
     fast : bool, optional
         If ``True``, skips percentile-based uint16 bit-depth detection. The
         default is ``False``.
@@ -457,13 +459,13 @@ def load_image(
     source: SourceType,
     *,
     page: int = 0,
-    base_dir: Optional[Union[str, Path]] = None,
-    max_mp: Optional[float] = 200.0,
+    base_dir: str | Path | None = None,
+    max_mp: float | None = 200.0,
     as_chw: bool = True,
     scale: bool = True,
     fast_scale: bool = True,
     **kwargs: Any,
-) -> Tuple[np.ndarray, LoadReport]:
+) -> tuple[np.ndarray, LoadReport]:
     """Load an image and return RGB data.
 
     Parameters
@@ -474,7 +476,7 @@ def load_image(
     page : int, optional
         Page index for multi-page TIFF files on disk. The default is ``0``.
     base_dir : str or pathlib.Path or None, optional
-        Optional root directory used to resolve relative paths.
+        Optional root directory used to resolve relative paths. Default is ``None``.
     max_mp : float or None, optional
         Maximum allowed image size in megapixels. If ``None``, no size check is
         applied. The default is ``200.0``.
@@ -526,11 +528,11 @@ def load_image(
 
 
 def load_images(
-    filenames: List[str],
+    filenames: list[str],
     data_dir: str,
     scale: bool = True,
     **kwargs: Any,
-) -> List[np.ndarray]:
+) -> list[np.ndarray]:
     """Load multiple images from one directory.
 
     Parameters
@@ -559,7 +561,7 @@ def load_images(
     RuntimeError
         If OpenCV fails to read or decode any image.
     """
-    res: List[np.ndarray] = []
+    res: list[np.ndarray] = []
 
     for file in filenames:
         img, _ = load_image(

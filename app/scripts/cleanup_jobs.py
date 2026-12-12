@@ -1,3 +1,4 @@
+"""Remove expired job data and free disk space when needed."""
 from __future__ import annotations
 
 import argparse
@@ -12,7 +13,6 @@ from app.services.job_paths import normalize_job_id
 from app.services.job_registry import read_json
 from app.services.job_state import delete_all_job_state
 
-
 logger = logging.getLogger(__name__)
 
 
@@ -21,13 +21,36 @@ ACTIVE_JOB_STATUSES = {"queued", "running"}
 
 
 def _format_gibibytes(value: int) -> str:
+    """Format a byte count as GiB with two decimal places.
+
+    Parameters
+    ----------
+    value : int
+        Input value to validate, convert, or format as specified by this helper.
+
+    Returns
+    -------
+    str
+        A byte count as GiB with two decimal places.
+    """
     return f"{value / GIBIBYTE:.2f} GiB"
 
 
 def _read_job_metadata(job_dir: Path) -> dict[str, Any] | None:
-    """
-    Read ``job.json`` from a job directory.
+    """Read ``job.json`` from a job directory.
 
+    Parameters
+    ----------
+    job_dir : Path
+        Directory containing one job and its job.json metadata.
+
+    Returns
+    -------
+    dict[str, Any] | None
+        ``job.json`` from a job directory.
+
+    Notes
+    -----
     Invalid or missing metadata is reported and handled as an orphaned job
     directory by the cleanup routine.
     """
@@ -70,9 +93,23 @@ def _job_last_updated(
     job_dir: Path,
     metadata: dict[str, Any] | None,
 ) -> float | None:
-    """
-    Determine the last relevant activity timestamp.
+    """Determine the last relevant activity timestamp.
 
+    Parameters
+    ----------
+    job_dir : Path
+        Directory containing one job and its job.json metadata.
+    metadata : dict[str, Any] | None
+        Metadata mapping read from the source file or job record.
+
+    Returns
+    -------
+    float | None
+        Activity timestamp in seconds, falling back to directory modification time;
+        None when unavailable.
+
+    Notes
+    -----
     ``job.json.updated_at`` is preferred. Directory modification time is used
     only for orphaned or malformed job directories.
     """
@@ -110,8 +147,21 @@ def _remove_job_directory(
     job_id: str,
     dry_run: bool,
 ) -> bool:
-    """
-    Delete Redis state and the complete job directory.
+    """Delete Redis state and the complete job directory.
+
+    Parameters
+    ----------
+    job_dir : Path
+        Directory containing one job and its job.json metadata.
+    job_id : str
+        UUID string identifying the job within the configured data directory.
+    dry_run : bool
+        If True, report candidates without deleting files or Redis state.
+
+    Returns
+    -------
+    bool
+        Whether the requested deletion or dry-run check succeeded.
     """
     if not job_dir.exists():
         return False
@@ -164,24 +214,30 @@ def cleanup_runtime_data(
     jobs_older_than_hours: float,
     dry_run: bool,
 ) -> dict[str, int]:
-    """
-    Delete complete job directories that have been inactive beyond the
+    """Delete complete job directories that have been inactive beyond the
     configured threshold.
-
-    All job-owned uploads, intermediate files, logs, results, thumbnails,
-    segmented images, caches, and reports are removed together.
 
     Parameters
     ----------
-    jobs_older_than_hours
+    jobs_older_than_hours : float
         Delete jobs whose ``updated_at`` value is older than this threshold.
-    dry_run
+    dry_run : bool
         Report matching jobs without deleting files or Redis state.
 
     Returns
     -------
     dict
         Cleanup counters.
+
+    Raises
+    ------
+    ValueError
+        jobs_older_than_hours must be greater than or equal to zero.
+
+    Notes
+    -----
+    All job-owned uploads, intermediate files, logs, results, thumbnails,
+    segmented images, caches, and reports are removed together.
     """
     if jobs_older_than_hours < 0:
         raise ValueError(
@@ -339,20 +395,14 @@ def cleanup_jobs_until_minimum_free_space(
     minimum_free_bytes: int,
     dry_run: bool,
 ) -> dict[str, int | bool]:
-    """
-    Remove the oldest non-running job directories until the filesystem that
+    """Remove the oldest non-running job directories until the filesystem that
     contains ``DATA_DIR`` has at least ``minimum_free_bytes`` available.
-
-    Jobs with status ``queued`` or ``running`` are never removed. Completed,
-    failed, draft, orphaned, and malformed jobs are considered in oldest-first
-    order. Job age is based on ``job.json.updated_at`` with directory mtime as
-    a fallback.
 
     Parameters
     ----------
-    minimum_free_bytes
+    minimum_free_bytes : int
         Required free space on the filesystem that contains ``DATA_DIR``.
-    dry_run
+    dry_run : bool
         Report the deletion order without removing files or Redis state.
 
     Returns
@@ -360,6 +410,18 @@ def cleanup_jobs_until_minimum_free_space(
     dict
         Disk-space and cleanup counters. All byte values are integers so the
         result can be serialized by Celery without conversion.
+
+    Raises
+    ------
+    ValueError
+        minimum_free_bytes must be greater than or equal to zero.
+
+    Notes
+    -----
+    Jobs with status ``queued`` or ``running`` are never removed. Completed,
+    failed, draft, orphaned, and malformed jobs are considered in oldest-first
+    order. Job age is based on ``job.json.updated_at`` with directory mtime as
+    a fallback.
     """
     if minimum_free_bytes < 0:
         raise ValueError(
@@ -562,6 +624,7 @@ def cleanup_jobs_until_minimum_free_space(
 
 
 def main() -> None:
+    """Parse cleanup command-line options and run stale-job cleanup."""
     parser = argparse.ArgumentParser(
         description=(
             "Delete stale AlloViewer job directories and their Redis state."

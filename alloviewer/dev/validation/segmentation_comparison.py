@@ -1,31 +1,49 @@
+"""Convert segmentation outputs to comparable image and mask representations."""
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, Optional, Sequence
+from collections.abc import Sequence
+from typing import Any, Union
 
 import numpy as np
-from torch.utils.data import DataLoader
-
-from ..segmentation.utils import collate_no_meta
-from ...image_analysis.segmenter import SegmenterUNet, SegmenterConfig, InstanceSegmenterConfig
-
 import torch
-
+from PIL import Image
+from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from ..segmentation import TiledH5Dataset, UNET_MEAN, UNET_STD
+from ...image_analysis.segmenter import (
+    InstanceSegmenterConfig,
+    SegmenterConfig,
+    SegmenterUNet,
+)
+from ..segmentation import UNET_MEAN, UNET_STD, TiledH5Dataset
+from ..segmentation.utils import collate_no_meta
 from .config import TrainingValidationConfig
 
-from typing import Union
-from PIL import Image
 ArrayLike = Union[np.ndarray, torch.Tensor]
 
 def denormalize_image(
     img: ArrayLike,
 ) -> ArrayLike:
-    """
-    Reverse (img - mean) / std normalization.
+    """Reverse (img - mean) / std normalization.
 
+    Parameters
+    ----------
+    img : ArrayLike
+        Input image array.
+
+    Returns
+    -------
+    ArrayLike
+        Image values after reversing the channel normalization.
+
+    Raises
+    ------
+    ValueError
+        Expected img with 3 or 4 dims, got shape {x.shape}
+
+    Notes
+    -----
     img:  torch.Tensor or np.ndarray, shape [C,H,W] or [T,C,H,W]
     mean: scalar or sequence of length C
     std:  scalar or sequence of length C
@@ -71,9 +89,23 @@ def denormalize_image(
         return x
 
 def instances_to_binary_uint8(mask: ArrayLike) -> np.ndarray:
-    """
-    Take an instance label map (0 = background, >0 = instance ID)
+    """Take an instance label map (0 = background, >0 = instance ID)
     and convert it to a binary mask {0,1} with dtype uint8.
+
+    Parameters
+    ----------
+    mask : ArrayLike
+        Spatial mask selecting the pixels used by this operation.
+
+    Returns
+    -------
+    numpy.ndarray
+        Unsigned eight-bit foreground mask derived from positive instance IDs.
+
+    Raises
+    ------
+    ValueError
+        Expected 2D mask after squeeze, got shape {m.shape}
     """
     m = to_numpy(mask)
 
@@ -90,16 +122,50 @@ def instances_to_binary_uint8(mask: ArrayLike) -> np.ndarray:
     return m_bin
 
 def to_numpy(x: ArrayLike) -> np.ndarray:
+    """Detach a PyTorch tensor to CPU when needed and return a NumPy array.
+
+    Parameters
+    ----------
+    x : ArrayLike
+        Input array or tensor to convert, resize, normalize, or smooth as described above.
+
+    Returns
+    -------
+    numpy.ndarray
+        NumPy representation of the input, moved to CPU for tensor input.
+    """
     if isinstance(x, torch.Tensor):
         x = x.detach().cpu().numpy()
     return np.asarray(x)
 
 def format_img_number(n: int) -> str:
-    """Convert image index to zero-padded 5-digit string."""
+    """Convert image index to zero-padded 5-digit string.
+
+    Parameters
+    ----------
+    n : int
+        Image index formatted with a prefix and zero padding.
+
+    Returns
+    -------
+    str
+        Decimal image index padded to at least five digits.
+    """
     return f"{n:05d}"
 
 def format_tile_number(n: int) -> str:
-    """Convert tile index to zero-padded 2-digit string."""
+    """Convert tile index to zero-padded 2-digit string.
+
+    Parameters
+    ----------
+    n : int
+        Tile index formatted with a prefix and zero padding.
+
+    Returns
+    -------
+    str
+        Decimal tile index padded to at least two digits.
+    """
     return f"{n:02d}"
 
 def save_tile_triplet_as_jpg(
@@ -110,9 +176,30 @@ def save_tile_triplet_as_jpg(
     imgj_mask: ArrayLike,
     unet_mask: ArrayLike,
 ) -> None:
-    """
-    Save original tile + ImageJ GT mask + U-Net mask as .jpg files.
+    """Save original tile + ImageJ GT mask + U-Net mask as .jpg files.
 
+    Parameters
+    ----------
+    out_dir : str
+        Directory in which generated outputs are stored.
+    img_no : int
+        Zero-based image index used to select or name the exported record.
+    tile_no : int
+        Zero-based tile index used to select or name the exported tile.
+    img : ArrayLike
+        Input image array.
+    imgj_mask : ArrayLike
+        Instance or foreground mask produced by the ImageJ method.
+    unet_mask : ArrayLike
+        Instance or foreground mask produced by the UNet method.
+
+    Raises
+    ------
+    ValueError
+        Unexpected image shape after denorm: {img_np.shape}
+
+    Notes
+    -----
     Files written:
         {img_no}_{tile_no}.jpg
         {img_no}_{tile_no}_imageJ.jpg
@@ -174,13 +261,34 @@ def export_images(
     segmenter: SegmenterUNet,
     gt_segmenter: SegmenterUNet,
     cfg: TrainingValidationConfig,
-    indices: Optional[Sequence[int]] = None,
-    stop: Optional[int] = None,
+    indices: Sequence[int] | None = None,
+    stop: int | None = None,
 ) -> None:
-    """
-    Run the UNet on every sample in a tiled H5 (sim or external),
+    """Run the UNet on every sample in a tiled H5 (sim or external),
     using meta["tiles"] to know how many tiles to keep.
 
+    Parameters
+    ----------
+    out_dir : str
+        Directory in which generated outputs are stored.
+    segmenter : SegmenterUNet
+        Callable UNet instance segmenter used to process the image.
+    gt_segmenter : SegmenterUNet
+        Segmenter used to construct the reference segmentation for export.
+    cfg : TrainingValidationConfig
+        Configuration object controlling this component.
+    indices : Optional[Sequence[int]]
+        Optional subset of dataset record indices. Default is ``None``.
+    stop : Optional[int]
+        Optional stop indicator checked between validation items. Default is ``None``.
+
+    Raises
+    ------
+    RuntimeError
+        segmentation_method='inst_seg' but segmenter did not return instance_labels
+
+    Notes
+    -----
     For each tile we compute the same metrics you already use.
 
     segmentation_method:
@@ -264,14 +372,26 @@ def export_segmentation_comparison(
     out_dir: str,
     model_dir: str,
     h5_dir: str,
-    stop: Optional[int] = None
+    stop: int | None = None
 ) -> None:
-    """
-    Run validation for a single combination of:
+    """Run validation for a single combination of:
         - unet_mode       in {"large","medium","small", ...}
         - dataset_mode    "external_images" or "tiles"
         - seg_method      in {"conventional", "inst_seg"}
 
+    Parameters
+    ----------
+    out_dir : str
+        Directory in which generated outputs are stored.
+    model_dir : str
+        Directory containing model checkpoint files.
+    h5_dir : str
+        Directory containing the input HDF5 datasets.
+    stop : Optional[int]
+        Optional stop indicator checked between validation items. Default is ``None``.
+
+    Notes
+    -----
     Writes a CSV for this combo and returns the DataFrame.
     """
 
@@ -285,7 +405,7 @@ def export_segmentation_comparison(
         cell_thr=0.5,
     )
 
-    seg_params: Dict[str, Any] = dict(
+    seg_params: dict[str, Any] = dict(
         unet_mode="small",
         model_dir=model_dir,
         model_file="best_small_tiles_S512_seed187.pth",

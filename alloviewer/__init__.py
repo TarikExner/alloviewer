@@ -1,29 +1,18 @@
-from .image_analysis.extractor import (
-    RGBExtractor
-)
-
+from .dev.segmentation import simulate_image
 from .image_analysis.calibrators import (
-    PCNCMedianCalibrator,
-    PCNCMeanCalibrator,
     PCNCGaussianRGCalibrator,
+    PCNCMeanCalibrator,
+    PCNCMedianCalibrator,
 )
-
 from .image_analysis.classifiers import (
     ROIClassifier,
+    ROIClassifierGaussian3Way,
     ROIClassifierNCUpper,
     ROIClassifierPCLower,
-    ROIClassifierGaussian3Way
 )
-
-from .image_analysis.segmenter import (
-    SegmenterUNet,
-    InstanceSegmenter
-)
-
-from .dev.segmentation import simulate_image
-
+from .image_analysis.extractor import RGBExtractor
+from .image_analysis.segmenter import InstanceSegmenter, SegmenterUNet
 from .image_analysis.structs import Plate, WellImage
-
 
 __all__ = [
     "RGBExtractor",

@@ -1,14 +1,14 @@
+"""Parse spreadsheet plate layouts into structured well records."""
 from __future__ import annotations
 
 import hashlib
 import io
 import re
-from typing import Any, BinaryIO, Dict, List, Optional, Tuple
+from typing import Any, BinaryIO
 
 from openpyxl import load_workbook
 
 from ..structs import LociMap, ParsedPlateLayout, WellLayout
-
 
 DEFAULT_PLATE_FORMAT = "6x10"
 
@@ -18,7 +18,7 @@ RESERVED_COLS = {
     "hla_combination_id", "race",
 }
 
-ALLOWED_LOCI_CANON: Dict[str, str] = {
+ALLOWED_LOCI_CANON: dict[str, str] = {
     "A": "A",
     "B": "B",
     "C": "C",
@@ -56,7 +56,7 @@ def _sha256_bytes(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
-def _clean(s: Any) -> Optional[str]:
+def _clean(s: Any) -> str | None:
     """Convert a cell value to a stripped string or ``None``.
 
     Parameters
@@ -76,7 +76,7 @@ def _clean(s: Any) -> Optional[str]:
     return s or None
 
 
-def _normalize_well_id(val: str) -> Optional[str]:
+def _normalize_well_id(val: str) -> str | None:
     """Normalize a well ID.
 
     Parameters
@@ -107,7 +107,7 @@ def _normalize_well_id(val: str) -> Optional[str]:
     return None
 
 
-def _normalize_locus_header(h: str) -> Optional[str]:
+def _normalize_locus_header(h: str) -> str | None:
     """Normalize an Excel header to a known locus label.
 
     Parameters
@@ -149,7 +149,7 @@ def _normalize_locus_header(h: str) -> Optional[str]:
     return ALLOWED_LOCI_CANON.get(x_up)
 
 
-def _infer_plate_format_from_wells(well_ids: List[str]) -> str:
+def _infer_plate_format_from_wells(well_ids: list[str]) -> str:
     """Infer a plate format from well IDs.
 
     Parameters
@@ -188,7 +188,7 @@ def _infer_plate_format_from_wells(well_ids: List[str]) -> str:
     return f"{n_rows}x{max_col}"
 
 
-def parse_excel_layout(fileobj: BinaryIO) -> Tuple[str, ParsedPlateLayout]:
+def parse_excel_layout(fileobj: BinaryIO) -> tuple[str, ParsedPlateLayout]:
     """Parse a vendor Excel plate layout.
 
     Parameters
@@ -223,9 +223,9 @@ def parse_excel_layout(fileobj: BinaryIO) -> Tuple[str, ParsedPlateLayout]:
     sha256 = _sha256_bytes(raw)
     wb = load_workbook(io.BytesIO(raw), data_only=True)
 
-    warnings: List[str] = []
-    lot_no: Optional[str] = None
-    compl_no: Optional[str] = None
+    warnings: list[str] = []
+    lot_no: str | None = None
+    compl_no: str | None = None
 
     for ws in wb.worksheets:
         max_r = min(ws.max_row, 120)
@@ -257,7 +257,7 @@ def parse_excel_layout(fileobj: BinaryIO) -> Tuple[str, ParsedPlateLayout]:
         except Exception:
             pass
 
-        def _scan_right(row: int, col: int, span: int = 12) -> Optional[str]:
+        def _scan_right(row: int, col: int, span: int = 12) -> str | None:
             """Return the first non-empty cell to the right of a cell.
 
             Parameters
@@ -314,7 +314,7 @@ def parse_excel_layout(fileobj: BinaryIO) -> Tuple[str, ParsedPlateLayout]:
 
     ws = wb.active
     header_row_idx = None
-    headers: List[str] = []
+    headers: list[str] = []
 
     for r in range(1, ws.max_row + 1):
         row_vals = [
@@ -365,8 +365,8 @@ def parse_excel_layout(fileobj: BinaryIO) -> Tuple[str, ParsedPlateLayout]:
     if header_row_idx is None:
         raise ValueError("Could not find a valid header row (need an 'ID' and 'Race' row).")
 
-    norm_headers: List[str] = []
-    norm_locus_headers: List[Optional[str]] = []
+    norm_headers: list[str] = []
+    norm_locus_headers: list[str | None] = []
     id_assigned = False
 
     for h in headers:
@@ -410,13 +410,13 @@ def parse_excel_layout(fileobj: BinaryIO) -> Tuple[str, ParsedPlateLayout]:
     )
     race_col_idx = norm_headers.index("race") if "race" in norm_headers else None
 
-    locus_cols: List[Tuple[int, str]] = [
+    locus_cols: list[tuple[int, str]] = [
         (idx, canon)
         for idx, canon in enumerate(norm_locus_headers)
         if canon
     ]
 
-    wells: Dict[str, WellLayout] = {}
+    wells: dict[str, WellLayout] = {}
     seen_loci: set[str] = set()
     r = header_row_idx + 1
     max_cols = len(norm_headers)
@@ -445,7 +445,7 @@ def parse_excel_layout(fileobj: BinaryIO) -> Tuple[str, ParsedPlateLayout]:
             else None
         )
 
-        loci_dict: Dict[str, List[str]] = {}
+        loci_dict: dict[str, list[str]] = {}
 
         for idx, locus_label in locus_cols:
             v = _clean(row_vals[idx]) if idx < len(row_vals) else None

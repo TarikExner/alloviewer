@@ -1,3 +1,4 @@
+"""Evaluate checkpoints on simulated datasets at tile and image level."""
 from __future__ import annotations
 
 """Validate UNet checkpoints on saved simulated validation H5 tiles.
@@ -34,8 +35,9 @@ Example:
 import gc
 import json
 import os
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Optional, Sequence, Tuple
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -47,40 +49,41 @@ from tqdm import tqdm
 from alloviewer.dev.segmentation import TiledH5Dataset
 from alloviewer.dev.segmentation.utils import collate_no_meta
 from alloviewer.image_analysis.segmenter import SegmenterUNet
+
 from .config import TrainingValidationConfig
-from .utils import (
-    iou_dice_overlap,
-    boundary_f1_skeletonized,
-    center_metrics_hungarian,
-    energy_metrics_extended_full,
-    nms_peaks_np,
-    validation_make_segmenter_and_config,
-    validation_extract_full_meta,
-    validation_extract_tile_meta,
-    validation_extract_tile_xy,
-    validation_extract_tile_n_cells_meta,
-    validation_extract_tile_frac_positive,
-    validation_extract_params,
-    validation_jsonify_params,
-    validation_as_float_or_nan,
-    validation_as_int_or_nan,
-    validation_locally_relabel_instances,
-    validation_count_positive_labels,
-    validation_prediction_masks_and_counts,
-    validation_count_error_vs_meta,
-    validation_summary_from_dataframe,
-    get_dataset_mode,
-    VALIDATION_VERSION_STORED_INST_GT,
-)
-# Shared measurement definitions for *all simulated comparisons*. Importing
-# this function does not load Cellpose or construct any neural network.
-from .simulated_segmentation_comparison import compare_simulated_instances
 from .imageJ_comparison import (
     _segment_full_probs,
     stitch_float_tiles_mean,
     stitch_instance_tiles,
 )
 
+# Shared measurement definitions for *all simulated comparisons*. Importing
+# this function does not load Cellpose or construct any neural network.
+from .simulated_segmentation_comparison import compare_simulated_instances
+from .utils import (
+    VALIDATION_VERSION_STORED_INST_GT,
+    boundary_f1_skeletonized,
+    center_metrics_hungarian,
+    energy_metrics_extended_full,
+    get_dataset_mode,
+    iou_dice_overlap,
+    nms_peaks_np,
+    validation_as_float_or_nan,
+    validation_as_int_or_nan,
+    validation_count_error_vs_meta,
+    validation_count_positive_labels,
+    validation_extract_full_meta,
+    validation_extract_params,
+    validation_extract_tile_frac_positive,
+    validation_extract_tile_meta,
+    validation_extract_tile_n_cells_meta,
+    validation_extract_tile_xy,
+    validation_jsonify_params,
+    validation_locally_relabel_instances,
+    validation_make_segmenter_and_config,
+    validation_prediction_masks_and_counts,
+    validation_summary_from_dataframe,
+)
 
 
 def _image_level_mask_metrics(
@@ -94,8 +97,35 @@ def _image_level_mask_metrics(
     segmenter: SegmenterUNet,
     segmentation_method: str,
 ) -> dict[str, Any]:
-    """One Dice/Jaccard measurement per simulated scene.
+    """Calculate image metrics for a complete scene or a single processed input.
 
+    Parameters
+    ----------
+    dataset_mode : str
+        Input preparation mode: tiles, pad_resize or crop_well_resize.
+    sample_idx : int
+        Index identifying the simulated scene.
+    meta : dict
+        Source dimensions and tile placement information.
+    stored : numpy.ndarray
+        Stored reference data for the sample.
+    pred : dict
+        UNet prediction fields for the current input.
+    cfg : TrainingValidationConfig
+        Dataset, loader, metric and export settings.
+    segmenter : SegmenterUNet
+        Configured UNet and instance post-processor.
+    segmentation_method : str
+        Use inst_seg for instance post-processing or conventional for connected
+        components.
+
+    Returns
+    -------
+    dict[str, Any]
+        Image-level record with scope, evaluation status and available mask metrics.
+
+    Notes
+    -----
     * ``tiles``: reconstruct an original-resolution scene only if tile
       positions cover the complete, independently known HxW extent.
       Average overlapping UNet probability maps and run the configured
@@ -133,6 +163,13 @@ def _image_level_mask_metrics(
         )
 
     def _single_processed_input() -> dict[str, Any]:
+        """Score the processed reference and prediction using the configured tolerance.
+
+        Returns
+        -------
+        dict[str, Any]
+            Instance and foreground agreement metrics for the processed image.
+        """
         if len(stored) != 1:
             raise ValueError(
                 f"Sample {sample_idx}: {dataset_mode} should have one processed tile, "
@@ -248,11 +285,36 @@ def _image_level_mask_metrics(
 def validate_unet_segmentation(
     segmenter: SegmenterUNet,
     cfg: TrainingValidationConfig,
-    indices: Optional[Sequence[int]] = None,
+    indices: Sequence[int] | None = None,
     segmentation_method: str = "inst_seg",
-) -> Tuple[pd.DataFrame, dict]:
-    """Validate one H5 set. Existing metric columns plus instance metrics.
+) -> tuple[pd.DataFrame, dict]:
+    """Evaluate one HDF5 dataset with the selected segmentation method.
 
+    Parameters
+    ----------
+    segmenter : SegmenterUNet
+        Configured UNet and instance post-processor.
+    cfg : TrainingValidationConfig
+        Dataset, loader, metric and export settings.
+    indices : Optional[Sequence[int]], optional
+        Subset of HDF5 samples to evaluate. Default is ``None``.
+    segmentation_method : str, optional
+        Use inst_seg for instance post-processing or conventional for connected
+        components. Default is ``'inst_seg'``.
+
+    Returns
+    -------
+    Tuple[pandas.DataFrame, dict]
+        Measurement table and summary of the evaluated samples.
+
+    Raises
+    ------
+    ValueError
+        The requested mode is unknown or requires an unavailable instance
+        post-processor.
+
+    Notes
+    -----
     Predictions come from exactly one UNet call per image. The legacy head
     metrics (cell/boundary/center/energy) remain separate from instance metrics.
     For conventional mode, connected components of cell_prob >= cell_thr
@@ -549,7 +611,30 @@ def run_single_training_validation(
     seg_method: str = "inst_seg",
     force: bool = False,
 ) -> pd.DataFrame:
-    """Evaluate one checkpoint/data-mode pair using the original file names."""
+    """Evaluate one checkpoint and input mode or reuse saved measurements.
+
+    Parameters
+    ----------
+    out_dir : str
+        Directory for the validation tables.
+    model_dir : str
+        Directory containing the checkpoints.
+    h5_dir : str
+        Root for the simulated datasets.
+    unet_mode : str
+        UNet checkpoint size.
+    dataset_mode : str
+        Input preparation mode: tiles, pad_resize or crop_well_resize.
+    seg_method : str, optional
+        Segmentation mode for the validation run. Default is ``'inst_seg'``.
+    force : bool, optional
+        Recompute even when a cached result exists. Default is ``False``.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Validation records for the requested combination.
+    """
     if dataset_mode not in ("crop_well_resize", "pad_resize", "tiles"):
         raise ValueError(f"Unknown dataset_mode: {dataset_mode}")
     if seg_method not in ("conventional", "inst_seg"):
@@ -597,7 +682,21 @@ def run_training_validation(
     seg_method: str = "inst_seg",
     force: bool = False,
 ) -> None:
-    """Run the original 3x3 grid of checkpoints/dataset modes."""
+    """Evaluate three model sizes on three input modes and write a combined CSV.
+
+    Parameters
+    ----------
+    out_dir : str
+        Directory for the validation tables.
+    model_dir : str
+        Directory containing the checkpoints.
+    h5_dir : str
+        Root for the simulated datasets.
+    seg_method : str, optional
+        Segmentation mode for the validation run. Default is ``'inst_seg'``.
+    force : bool, optional
+        Recompute even when a cached result exists. Default is ``False``.
+    """
     frames = []
     for unet_mode in ("large", "medium", "small"):
         for dataset_mode in ("crop_well_resize", "pad_resize", "tiles"):

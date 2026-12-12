@@ -43,13 +43,13 @@ from __future__ import annotations
 import argparse
 import json
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 import pandas as pd
-
 
 SCORE_ORDER = (1, 2, 4, 6, 8)
 PRIMARY = "F1_center_4px"
@@ -96,6 +96,28 @@ COLUMNS = [
 
 @dataclass(frozen=True)
 class Settings:
+    """Configure the Table S3 inputs, resampling and export options.
+
+    Attributes
+    ----------
+    results_dir : Path, optional
+        Directory containing the validation CSV files. Default is
+        ``Path('./results')``.
+    output_dir : Path | None, optional
+        Destination for the supplementary table and audit files. Use the results
+        directory when omitted. Default is ``None``.
+    bootstraps : int, optional
+        Number of bootstrap draws, at least 100. Default is ``5000``.
+    permutations : int, optional
+        Number of random sign patterns for the Monte Carlo test, at least 99. Default
+        is ``19999``.
+    seed : int, optional
+        Base seed for the separate resampling streams. Default is ``187``.
+    primary_only : bool, optional
+        Restrict Figure 3 to the primary segmentation metric. Default is ``False``.
+    csv_only : bool, optional
+        Skip the Excel workbook. Default is ``False``.
+    """
     results_dir: Path = Path("./results")
     output_dir: Path | None = None
     bootstraps: int = 5000
@@ -105,6 +127,13 @@ class Settings:
     csv_only: bool = False
 
     def __post_init__(self):
+        """Check the minimum bootstrap and permutation sample sizes.
+
+        Raises
+        ------
+        ValueError
+            There are fewer than 100 bootstrap draws or 99 permutations.
+        """
         if self.bootstraps < 100:
             raise ValueError("bootstraps must be >= 100")
         if self.permutations < 99:
@@ -112,6 +141,29 @@ class Settings:
 
 
 def _read(root: Path, name: str, required: Sequence[str]) -> pd.DataFrame:
+    """Read a nonempty results file and verify the required columns.
+
+    Parameters
+    ----------
+    root : Path
+        Directory containing the input CSV files.
+    name : str
+        CSV filename relative to the results directory.
+    required : Sequence[str]
+        Column names that must be present.
+
+    Returns
+    -------
+    pandas.DataFrame
+        All input rows and columns.
+
+    Raises
+    ------
+    FileNotFoundError
+        The input path is not a file.
+    ValueError
+        The input is empty or lacks a required column.
+    """
     path = root / name
     if not path.is_file():
         raise FileNotFoundError(f"Missing required input: {path}")
@@ -125,6 +177,27 @@ def _read(root: Path, name: str, required: Sequence[str]) -> pd.DataFrame:
 
 
 def _numeric(s: pd.Series, name: str, *, unit: bool = False) -> pd.Series:
+    """Coerce measurements to numbers and optionally check the unit interval.
+
+    Parameters
+    ----------
+    s : pandas.Series
+        Source values indexed by observation.
+    name : str
+        Label identifying the dataset or field.
+    unit : bool, optional
+        Require nonmissing results to lie in [0, 1]. Default is ``False``.
+
+    Returns
+    -------
+    pandas.Series
+        Converted series with failed conversions set to NaN.
+
+    Raises
+    ------
+    ValueError
+        A nonmissing value fails the requested interval check.
+    """
     out = pd.to_numeric(s, errors="coerce")
     bad = s.notna() & ~np.isfinite(out)
     if bad.any():
@@ -135,6 +208,18 @@ def _numeric(s: pd.Series, name: str, *, unit: bool = False) -> pd.Series:
 
 
 def _method(s: pd.Series) -> pd.Series:
+    """Map known segmentation aliases to the two comparison labels.
+
+    Parameters
+    ----------
+    s : pandas.Series
+        Source values indexed by observation.
+
+    Returns
+    -------
+    pandas.Series
+        UNet or CellPose-SAM labels with missing entries for unknown names.
+    """
     normalized = s.astype("string").str.strip().str.casefold()
     return normalized.map({
         "unet": "UNet", "alloviewer_unet": "UNet", "alloviewer": "UNet",
@@ -144,6 +229,22 @@ def _method(s: pd.Series) -> pd.Series:
 
 
 def _unique(df: pd.DataFrame, keys: list[str], desc: str) -> None:
+    """Reject repeated observations at the given level of analysis.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        Observation table containing the named comparison columns.
+    keys : list[str]
+        Columns that jointly identify an observation.
+    desc : str
+        Text identifying the comparison.
+
+    Raises
+    ------
+    ValueError
+        At least one combination of keys is repeated.
+    """
     dup = df.duplicated(keys, keep=False)
     if dup.any():
         examples = df.loc[dup, keys].head(5).to_dict("records")
@@ -152,7 +253,22 @@ def _unique(df: pd.DataFrame, keys: list[str], desc: str) -> None:
 
 def _bootstrap_means(values: np.ndarray, rng: np.random.Generator,
                      n_boot: int) -> tuple[float, float]:
-    """Percentile CI for the unweighted mean of independent cluster means."""
+    """Resample independent cluster means with equal weight.
+
+    Parameters
+    ----------
+    values : numpy.ndarray
+        One mean per independent cluster. Nonfinite entries are ignored.
+    rng : np.random.Generator
+        Random generator used for sampling.
+    n_boot : int
+        Number of bootstrap samples.
+
+    Returns
+    -------
+    tuple[float, float]
+        2.5th and 97.5th percentiles, both NaN for fewer than two finite values.
+    """
     vals = np.asarray(values, dtype=float)
     vals = vals[np.isfinite(vals)]
     if len(vals) < 2:
@@ -167,8 +283,24 @@ def _bootstrap_means(values: np.ndarray, rng: np.random.Generator,
 
 def _signflip_p(differences: np.ndarray, rng: np.random.Generator,
                 n_perm: int) -> float:
-    """Two-sided paired cluster sign-flip permutation test, mean statistic.
+    """Test the absolute paired mean under independent sign reversals.
 
+    Parameters
+    ----------
+    differences : numpy.ndarray
+        One paired difference per cluster.
+    rng : np.random.Generator
+        Random generator used for sampling.
+    n_perm : int
+        Number of random sign patterns for more than 15 finite pairs.
+
+    Returns
+    -------
+    float
+        Two-sided p-value, or NaN for fewer than two finite pairs.
+
+    Notes
+    -----
     Null: the sign of the paired difference is exchangeable per cluster.
     Exact enumeration for 2..15 clusters; otherwise seeded Monte Carlo.
     """
@@ -199,7 +331,13 @@ def _signflip_p(differences: np.ndarray, rng: np.random.Generator,
 
 
 def _holm(rows: list[dict[str, Any]]) -> None:
-    """Holm adjustment within primary tests and within secondary tests."""
+    """Add adjusted p-values to eligible records in place, by test family.
+
+    Parameters
+    ----------
+    rows : list[dict[str, Any]]
+        Records to include in the table or summary.
+    """
     for family in ("primary", "secondary"):
         which = [i for i, row in enumerate(rows)
                  if row.get("family") == family and np.isfinite(row.get("p", np.nan))]
@@ -218,6 +356,42 @@ def _row(panel: str, cohort: str, endpoint: str, n_obs: int,
          delta: str = "", p: float = np.nan, family: str = "",
          notes: str = "", scale: str = "number",
          **audit: Any) -> dict[str, Any]:
+    """Collect a reported estimate and its numeric audit fields.
+
+    Parameters
+    ----------
+    panel : str
+        Figure panel identifier.
+    cohort : str
+        Label for the population being summarized.
+    endpoint : str
+        Name of the reported measure.
+    n_obs : int
+        Number of observations used.
+    n_clusters : int
+        Number of independent groups used.
+    result : str
+        Formatted estimate for the published table.
+    ci : tuple[float, float] | None, optional
+        Unformatted lower and upper confidence limits. Default is ``None``.
+    delta : str, optional
+        Formatted difference between the paired methods. Default is ``''``.
+    p : float, optional
+        Unadjusted test probability. Default is ``np.nan``.
+    family : str, optional
+        Group used for Holm adjustment. Default is ``''``.
+    notes : str, optional
+        Explanation of the estimate or sampling unit. Default is ``''``.
+    scale : str, optional
+        Use percent for bounds reported as percentages. Default is ``'number'``.
+    **audit : dict
+        Extra named values to retain in the numeric audit.
+
+    Returns
+    -------
+    dict[str, Any]
+        Record for the audit table, including raw interval bounds.
+    """
     return dict(panel=panel, cohort=cohort, endpoint=endpoint,
                 n_observations=int(n_obs), n_clusters=int(n_clusters),
                 result=result, ci_lo=None if ci is None else ci[0],
@@ -226,12 +400,38 @@ def _row(panel: str, cohort: str, endpoint: str, n_obs: int,
 
 
 def _fmt_float(v: float, ndigits: int = 3) -> str:
+    """Format a measurement to a fixed number of decimal places.
+
+    Parameters
+    ----------
+    v : float
+        Value to format.
+    ndigits : int, optional
+        Number of digits after the decimal point. Default is ``3``.
+
+    Returns
+    -------
+    str
+        Display text with NA for a nonfinite measurement.
+    """
     if not np.isfinite(v):
         return "NA"
     return f"{v:.{ndigits}f}"
 
 
 def _fmt_p(v: float) -> str:
+    """Format a p-value using extra precision for small values.
+
+    Parameters
+    ----------
+    v : float
+        Value to format.
+
+    Returns
+    -------
+    str
+        Reported probability, threshold text or a dash for unavailable tests.
+    """
     if not np.isfinite(v):
         return "—"
     if v < 1e-4:
@@ -240,6 +440,22 @@ def _fmt_p(v: float) -> str:
 
 
 def _fmt_ci(lo: float | None, hi: float | None, scale: str = "number") -> str:
+    """Format an interval as a pair of numbers or percentages.
+
+    Parameters
+    ----------
+    lo : float | None
+        Lower confidence limit.
+    hi : float | None
+        Upper confidence limit.
+    scale : str, optional
+        Use percent for bounds reported as percentages. Default is ``'number'``.
+
+    Returns
+    -------
+    str
+        Lower and upper bounds separated by a dash, or NA if unavailable.
+    """
     if lo is None or hi is None or not np.isfinite([lo, hi]).all():
         return "NA"
     if scale == "percent":
@@ -248,6 +464,26 @@ def _fmt_ci(lo: float | None, hi: float | None, scale: str = "number") -> str:
 
 
 def _paired_real(root: Path, metric: str) -> pd.DataFrame:
+    """Pair methods within annotator before averaging by source image.
+
+    Parameters
+    ----------
+    root : Path
+        Directory containing the input CSV files.
+    metric : str
+        Score column to pair across methods.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per image with mean scores over annotators shared by both methods.
+
+    Raises
+    ------
+    ValueError
+        The method columns or complete image–annotator pairs are missing, or
+        observations are invalid.
+    """
     df = _read(root, "manual_segmentation_comparison_v2.csv",
                ["level", "status", "source_image_key", "human_annotator", "method", metric])
     df = df.loc[df["level"].astype(str).str.lower().eq("image") &
@@ -271,6 +507,25 @@ def _paired_real(root: Path, metric: str) -> pd.DataFrame:
 
 
 def _paired_simulated(root: Path, metric: str) -> pd.DataFrame:
+    """Pair full-image results by simulation sample index.
+
+    Parameters
+    ----------
+    root : Path
+        Directory containing the input CSV files.
+    metric : str
+        Score column to pair across methods.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per complete sample with UNet and CellPose-SAM scores.
+
+    Raises
+    ------
+    ValueError
+        Samples are duplicated, invalid or cannot be paired across both methods.
+    """
     df = _read(root, "testing_val_CPIJ_small_inst_seg.csv",
                ["metric_level", "sample_idx", metric])
     df = df.loc[df["metric_level"].astype(str).str.lower().eq("image")].copy()
@@ -296,6 +551,23 @@ def _paired_simulated(root: Path, metric: str) -> pd.DataFrame:
 
 
 def figure3_statistics(root: Path, settings: Settings, qa: dict[str, Any]) -> list[dict[str, Any]]:
+    """Compare paired segmentation scores and record sample sizes in qa.
+
+    Parameters
+    ----------
+    root : Path
+        Directory containing the input CSV files.
+    settings : Settings
+        Input paths, calculation options and output settings.
+    qa : dict[str, Any]
+        Audit mapping updated in place with counts and results.
+
+    Returns
+    -------
+    list[dict[str, Any]]
+        Per-cohort results with mean differences, bootstrap intervals and sign-flip
+        p-values.
+    """
     rows = []
     for panel, source, loader, cohort in (
         ("Figure 3D", "manual_segmentation_comparison_v2.csv", _paired_real, "Real microscopy"),
@@ -335,8 +607,29 @@ def figure3_statistics(root: Path, settings: Settings, qa: dict[str, Any]) -> li
 
 def _clustered_rate(df: pd.DataFrame, cluster: str, vector: pd.Series,
                     settings: Settings, seed_offset: int) -> tuple[float, tuple[float, float], int]:
-    """Pooled image-level proportion with experiment-cluster bootstrap CI.
+    """Estimate a pooled rate by resampling whole experiments.
 
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        Observation table containing the named comparison columns.
+    cluster : str
+        Column identifying independent groups.
+    vector : pandas.Series
+        Observation values in the same row order as the input frame.
+    settings : Settings
+        Input paths, calculation options and output settings.
+    seed_offset : int
+        Offset added to the configured seed for this comparison.
+
+    Returns
+    -------
+    tuple[float, tuple[float, float], int]
+        Pooled rate, 95% interval and number of clusters; the interval needs at least
+        two clusters.
+
+    Notes
+    -----
     This yields the same point estimate as the image-count fraction in the
     figure, while resampling entire experiments (rather than individual wells).
     """
@@ -362,6 +655,20 @@ def _clustered_rate(df: pd.DataFrame, cluster: str, vector: pd.Series,
 
 
 def _binary_measures(ref: np.ndarray, pred: np.ndarray) -> dict[str, float]:
+    """Count paired binary outcomes and calculate classification rates.
+
+    Parameters
+    ----------
+    ref : numpy.ndarray
+        Reference binary outcomes.
+    pred : numpy.ndarray
+        Corresponding predicted binary outcomes.
+
+    Returns
+    -------
+    dict[str, float]
+        Confusion counts and derived rates; undefined ratios are NaN.
+    """
     ref = np.asarray(ref, dtype=bool)
     pred = np.asarray(pred, dtype=bool)
     tp = float(np.sum(ref & pred))
@@ -369,6 +676,20 @@ def _binary_measures(ref: np.ndarray, pred: np.ndarray) -> dict[str, float]:
     fp = float(np.sum(~ref & pred))
     fn = float(np.sum(ref & ~pred))
     def div(num: float, den: float) -> float:
+        """Divide a count by its eligible total.
+
+        Parameters
+        ----------
+        num : float
+            Number of observations satisfying the condition.
+        den : float
+            Total number eligible for this rate.
+
+        Returns
+        -------
+        float
+            Ratio, or NaN for a zero denominator.
+        """
         return num / den if den else np.nan
     return {
         "agreement": div(tp + tn, tp + tn + fp + fn),
@@ -384,8 +705,29 @@ def _binary_measures(ref: np.ndarray, pred: np.ndarray) -> dict[str, float]:
 
 def _clustered_binary(df: pd.DataFrame, ref_col: str, pred_col: str,
                       settings: Settings, seed_offset: int) -> dict[str, Any]:
-    """Pooled classification estimates with experiment-cluster bootstrap CIs.
+    """Estimate pooled binary outcomes with experiment-level resampling.
 
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        Observation table containing the named comparison columns.
+    ref_col : str
+        Column of reference binary decisions.
+    pred_col : str
+        Column of predicted binary decisions.
+    settings : Settings
+        Input paths, calculation options and output settings.
+    seed_offset : int
+        Offset added to the configured seed for this comparison.
+
+    Returns
+    -------
+    dict[str, Any]
+        Rates, intervals, confusion counts and cluster count. Bounds need at least 80%
+        finite bootstrap estimates.
+
+    Notes
+    -----
     Preserve experiment-level joint (reference, prediction) vectors when
     resampling; proportions use the pooled estimand (not equal experiment
     weighting) to match the confusion matrices.
@@ -401,8 +743,34 @@ def _clustered_binary(df: pd.DataFrame, ref_col: str, pred_col: str,
     point = counts.sum(axis=0)
     metric_names = ["agreement", "sensitivity", "specificity", "ppv", "npv", "fpr", "fnr"]
     def calculate(cnt: np.ndarray) -> np.ndarray:
+        """Calculate seven rates along the last axis of a count array.
+
+        Parameters
+        ----------
+        cnt : numpy.ndarray
+            Counts with TN, FP, FN and TP on the last axis.
+
+        Returns
+        -------
+        numpy.ndarray
+            Agreement, sensitivity, specificity, PPV, NPV, FPR and FNR, in that order.
+        """
         tn, fp, fn, tp = [cnt[..., i] for i in range(4)]
         def frac(n, d):
+            """Divide broadcastable count arrays where the denominator is positive.
+
+            Parameters
+            ----------
+            n : array_like
+                Numerator counts.
+            d : array_like
+                Denominator counts.
+
+            Returns
+            -------
+            numpy.ndarray
+                Elementwise ratios with NaN elsewhere.
+            """
             return np.divide(n, d, out=np.full(np.broadcast_shapes(np.shape(n), np.shape(d)),
                                                np.nan, dtype=float), where=d > 0)
         return np.stack((frac(tn + tp, tn + tp + fp + fn), frac(tp, tp + fn),
@@ -423,7 +791,7 @@ def _clustered_binary(df: pd.DataFrame, ref_col: str, pred_col: str,
                 ci[key] = tuple(map(float, np.quantile(finite, [0.025, 0.975])))
     out = {k: float(point_values[i]) for i, k in enumerate(metric_names)}
     out.update({f"{k}_ci": ci[k] for k in metric_names})
-    out.update(zip(("tn", "fp", "fn", "tp"), map(int, point)))
+    out.update(zip(("tn", "fp", "fn", "tp"), map(int, point), strict=False))
     out["n_clusters"] = len(counts)
     return out
 
@@ -431,6 +799,34 @@ def _clustered_binary(df: pd.DataFrame, ref_col: str, pred_col: str,
 def _binary_rows(panel: str, cohort: str, desc: str, df: pd.DataFrame,
                  ref: str, pred: str, settings: Settings, seed_offset: int,
                  note: str) -> list[dict[str, Any]]:
+    """Format clustered classification estimates for one comparison.
+
+    Parameters
+    ----------
+    panel : str
+        Figure panel identifier.
+    cohort : str
+        Label for the population being summarized.
+    desc : str
+        Text identifying the comparison.
+    df : pandas.DataFrame
+        Observation table containing the named comparison columns.
+    ref : str
+        Name of the reference decision column.
+    pred : str
+        Name of the prediction column.
+    settings : Settings
+        Input paths, calculation options and output settings.
+    seed_offset : int
+        Offset added to the configured seed for this comparison.
+    note : str
+        Context to include with the estimate.
+
+    Returns
+    -------
+    list[dict[str, Any]]
+        Table records for the reported binary measures.
+    """
     summary = _clustered_binary(df, ref, pred, settings, seed_offset)
     out = []
     for metric, label in (
@@ -453,6 +849,22 @@ def _binary_rows(panel: str, cohort: str, desc: str, df: pd.DataFrame,
 
 
 def figure4_statistics(root: Path, settings: Settings, qa: dict[str, Any]) -> list[dict[str, Any]]:
+    """Summarize site-specific scores and valid corrections and update qa.
+
+    Parameters
+    ----------
+    root : Path
+        Directory containing the input CSV files.
+    settings : Settings
+        Input paths, calculation options and output settings.
+    qa : dict[str, Any]
+        Audit mapping updated in place with counts and results.
+
+    Returns
+    -------
+    list[dict[str, Any]]
+        Agreement and review records for the Frankfurt and Berlin cohorts.
+    """
     scores = _read(root, "figure4_all_scoring_images.csv",
                    ["site", "Folder", "median_human", "unet_score", "human_pattern",
                     "human_1", "human_2", "human_3", "unet_differs_median"])
@@ -542,6 +954,23 @@ def figure4_statistics(root: Path, settings: Settings, qa: dict[str, Any]) -> li
 
 
 def _selected_parc(root: Path) -> tuple[str, str]:
+    """Identify the single default PARC setting in the summary.
+
+    Parameters
+    ----------
+    root : Path
+        Directory containing the input CSV files.
+
+    Returns
+    -------
+    tuple[str, str]
+        Original algorithm label and parameter JSON for exact matching.
+
+    Raises
+    ------
+    ValueError
+        The settings cannot be parsed or the default is not unique.
+    """
     summary = _read(root, "flow_validation_summary.csv",
                     ["algorithm", "algorithm_params_json"])
     settings = summary[["algorithm", "algorithm_params_json"]].drop_duplicates()
@@ -562,6 +991,25 @@ def _selected_parc(root: Path) -> tuple[str, str]:
 
 
 def _select_setting(df: pd.DataFrame, selected: tuple[str, str]) -> pd.DataFrame:
+    """Match both flow setting columns as stored in the CSV.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        Observation table containing the named comparison columns.
+    selected : tuple[str, str]
+        Algorithm and parameter JSON strings to retain.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Independent copy of matching rows.
+
+    Raises
+    ------
+    ValueError
+        A setting column is absent.
+    """
     if not {"algorithm", "algorithm_params_json"}.issubset(df.columns):
         raise ValueError("Flow CSV missing algorithm/algorithm_params_json")
     return df.loc[df["algorithm"].astype(str).eq(selected[0]) &
@@ -569,6 +1017,22 @@ def _select_setting(df: pd.DataFrame, selected: tuple[str, str]) -> pd.DataFrame
 
 
 def figure5_statistics(root: Path, settings: Settings, qa: dict[str, Any]) -> list[dict[str, Any]]:
+    """Evaluate gate scores and IgG decisions for the default PARC setting.
+
+    Parameters
+    ----------
+    root : Path
+        Directory containing the input CSV files.
+    settings : Settings
+        Input paths, calculation options and output settings.
+    qa : dict[str, Any]
+        Audit mapping updated in place with counts and results.
+
+    Returns
+    -------
+    list[dict[str, Any]]
+        Flow results grouped by center and endpoint, with diagnostics added to qa.
+    """
     chosen = _selected_parc(root)
     gates = _read(root, "flow_validation_metrics_long.csv",
                   ["dataset", "experiment", "file_name", "gate", "f1",
@@ -656,6 +1120,18 @@ def figure5_statistics(root: Path, settings: Settings, qa: dict[str, Any]) -> li
 
 
 def _publication_table(rows: list[dict[str, Any]]) -> pd.DataFrame:
+    """Format the numeric audit records for publication.
+
+    Parameters
+    ----------
+    rows : list[dict[str, Any]]
+        Records to include in the table or summary.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Table in the prescribed column order.
+    """
     out = []
     for r in rows:
         ci = _fmt_ci(r.get("ci_lo"), r.get("ci_hi"), r.get("scale", "number"))
@@ -677,7 +1153,15 @@ def _publication_table(rows: list[dict[str, Any]]) -> pd.DataFrame:
 
 
 def _excel(table: pd.DataFrame, destination: Path) -> None:
-    """Export a single-sheet supplementary statistics table via openpyxl."""
+    """Write a formatted single-sheet Table S3 workbook.
+
+    Parameters
+    ----------
+    table : pandas.DataFrame
+        Formatted results ready to export.
+    destination : Path
+        Path of the output workbook.
+    """
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
@@ -756,6 +1240,19 @@ def _excel(table: pd.DataFrame, destination: Path) -> None:
 
 
 def run(settings: Settings) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
+    """Build Table S3, adjust p-values and write the table and audit files.
+
+    Parameters
+    ----------
+    settings : Settings
+        Input paths, calculation options and output settings.
+
+    Returns
+    -------
+    tuple[pandas.DataFrame, pandas.DataFrame, dict[str, Any]]
+        Formatted table, numeric audit frame and quality checks. CSV and JSON files
+        are always written; Excel is optional.
+    """
     root = Path(settings.results_dir)
     output = Path(settings.output_dir) if settings.output_dir is not None else root
     output.mkdir(parents=True, exist_ok=True)
@@ -792,6 +1289,14 @@ def run(settings: Settings) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]
 
 
 def main(argv: list[str] | None = None) -> None:
+    """Parse the command line and generate Supplementary Table S3.
+
+    Parameters
+    ----------
+    argv : list[str] | None, optional
+        Arguments excluding the program name. None reads the process command line.
+        Default is ``None``.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--results-dir", type=Path, default=Path("./results"))
     parser.add_argument("--output-dir", type=Path, default=None)

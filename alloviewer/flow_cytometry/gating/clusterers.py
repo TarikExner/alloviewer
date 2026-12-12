@@ -1,7 +1,8 @@
+"""Adapt clustering algorithms to a common fitting and prediction interface."""
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, Optional, Protocol
+from typing import Literal, Protocol
 
 import hdbscan
 import numpy as np
@@ -10,7 +11,6 @@ from hdbscan.prediction import approximate_predict, approximate_predict_scores
 from parc import PARC
 
 from .config import ClustererConfig, FlowSOMConfig, HDBSCANConfig, PARCConfig
-
 
 FlowSOMLabelKind = Literal["cluster", "metacluster"]
 
@@ -27,21 +27,33 @@ class GenericPrediction:
         Prediction confidence or assignment probability, when available.
     outlier_score : numpy.ndarray or None, optional
         Outlier scores, when available.
+
+    Attributes
+    ----------
+    labels : numpy.ndarray
+        Predicted cluster labels.
+    prob : numpy.ndarray or None, optional
+        Prediction confidence or assignment probability, when available. Default is
+        ``None``.
+    outlier_score : numpy.ndarray or None, optional
+        Outlier scores, when available. Default is ``None``.
     """
 
     labels: np.ndarray
-    prob: Optional[np.ndarray] = None
-    outlier_score: Optional[np.ndarray] = None
+    prob: np.ndarray | None = None
+    outlier_score: np.ndarray | None = None
 
 
 class BaseClusterer(Protocol):
     """Protocol for clustering backends.
 
+    Notes
+    -----
     Classes implementing this protocol can be used by the gating workflow as
     interchangeable clustering backends.
     """
 
-    def fit(self, X: np.ndarray) -> "BaseClusterer":
+    def fit(self, X: np.ndarray) -> BaseClusterer:
         """Fit the clusterer.
 
         Parameters
@@ -98,6 +110,18 @@ class FlowSOMClusterer:
     """
 
     def __init__(self, cfg: FlowSOMConfig) -> None:
+        """Initialize the FlowSOM adapter from its clusterer settings.
+
+        Parameters
+        ----------
+        cfg : FlowSOMConfig
+            FlowSOM clusterer configuration.
+
+        Raises
+        ------
+        ValueError
+            cfg.label_kind must be 'cluster' or 'metacluster'
+        """
         if cfg.label_kind not in {"cluster", "metacluster"}:
             raise ValueError("cfg.label_kind must be 'cluster' or 'metacluster'")
 
@@ -111,10 +135,10 @@ class FlowSOMClusterer:
         self.model = FlowSOMEstimator(**estimator_kwargs)
 
         self._is_fitted = False
-        self._X_fit: Optional[np.ndarray] = None
-        self._labels_fit: Optional[np.ndarray] = None
+        self._X_fit: np.ndarray | None = None
+        self._labels_fit: np.ndarray | None = None
 
-    def fit(self, X: np.ndarray) -> "FlowSOMClusterer":
+    def fit(self, X: np.ndarray) -> FlowSOMClusterer:
         """Fit FlowSOM on a feature matrix.
 
         Parameters
@@ -232,6 +256,13 @@ class PARCClusterer(PARC):
     """
 
     def __init__(self, cfg: PARCConfig) -> None:
+        """Initialize the PARC adapter from its clusterer settings.
+
+        Parameters
+        ----------
+        cfg : PARCConfig
+            PARC clusterer configuration.
+        """
         self.cfg = cfg
         self.allow_oos_prediction = cfg.allow_oos_prediction
         self.prediction_k = cfg.prediction_k
@@ -259,9 +290,9 @@ class PARCClusterer(PARC):
         )
 
         self._is_fitted = False
-        self._X_fit: Optional[np.ndarray] = None
+        self._X_fit: np.ndarray | None = None
 
-    def fit(self, X: np.ndarray) -> "PARCClusterer":
+    def fit(self, X: np.ndarray) -> PARCClusterer:
         """Fit PARC on a feature matrix.
 
         Parameters
@@ -399,6 +430,13 @@ class HDBSCANClusterer:
     """
 
     def __init__(self, cfg: HDBSCANConfig) -> None:
+        """Initialize the HDBSCAN adapter from its clusterer settings.
+
+        Parameters
+        ----------
+        cfg : HDBSCANConfig
+            HDBSCAN clusterer configuration.
+        """
         self.cfg = cfg
         self.min_cluster_size = cfg.min_cluster_size
         self.min_samples = cfg.min_samples
@@ -412,17 +450,18 @@ class HDBSCANClusterer:
 
     def modify_model(
         self,
-        min_cluster_size: Optional[int] = None,
-        min_samples: Optional[int] = None,
+        min_cluster_size: int | None = None,
+        min_samples: int | None = None,
     ) -> None:
         """Rebuild the underlying HDBSCAN model.
 
         Parameters
         ----------
         min_cluster_size : int or None, optional
-            Minimum cluster size. If ``None``, the current value is reused.
+            Minimum cluster size. If ``None``, the current value is reused. Default is ``None``.
         min_samples : int or None, optional
-            Minimum samples value. If ``None``, the current value is reused.
+            Minimum samples value. If ``None``, the current value is reused. Default is
+            ``None``.
         """
         if min_cluster_size is None:
             min_cluster_size = self.min_cluster_size
@@ -440,7 +479,7 @@ class HDBSCANClusterer:
         )
 
 
-    def fit(self, X: np.ndarray) -> "HDBSCANClusterer":
+    def fit(self, X: np.ndarray) -> HDBSCANClusterer:
         """Fit HDBSCAN with bounded adaptive cluster-size adjustment.
 
         The initial fit uses the configured parameters. If its noise
@@ -542,7 +581,7 @@ class HDBSCANClusterer:
         return self
 
 
-    def fit_old(self, X: np.ndarray) -> "HDBSCANClusterer":
+    def fit_old(self, X: np.ndarray) -> HDBSCANClusterer:
         """Fit HDBSCAN on a feature matrix.
 
         Parameters

@@ -1,11 +1,11 @@
+"""Prepare flow arrays, population summaries and display data."""
 from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any
 
 import numpy as np
-
 
 CORE_GATES = ("All Cells", "Singlets", "Lymphocytes")
 
@@ -52,7 +52,7 @@ def sanitize_array(a: np.ndarray) -> np.ndarray:
     )
 
 
-def as_list_finite(a: np.ndarray) -> List[float]:
+def as_list_finite(a: np.ndarray) -> list[float]:
     """Convert an array to a finite Python list.
 
     Parameters
@@ -99,7 +99,7 @@ def simpoints(
     x: np.ndarray,
     y: np.ndarray,
     in_gate: np.ndarray,
-) -> List[Dict[str, Any]]:
+) -> list[dict[str, Any]]:
     """Build serializable scatter-plot points.
 
     Parameters
@@ -122,11 +122,11 @@ def simpoints(
 
     return [
         {"x": float(xx), "y": float(yy), "inGate": bool(gg)}
-        for xx, yy, gg in zip(x2, y2, g2)
+        for xx, yy, gg in zip(x2, y2, g2, strict=False)
     ]
 
 
-def population_result_to_dict(p, display_label_fn) -> Dict[str, Any]:
+def population_result_to_dict(p, display_label_fn) -> dict[str, Any]:
     """Convert a population result to a serializable dictionary.
 
     Parameters
@@ -160,8 +160,8 @@ def population_result_to_dict(p, display_label_fn) -> Dict[str, Any]:
 
 def build_label_maps(
     fitted,
-    marker_to_population: Dict[str, str],
-) -> tuple[List[str], Dict[str, str], Dict[str, str], Dict[str, str]]:
+    marker_to_population: dict[str, str],
+) -> tuple[list[str], dict[str, str], dict[str, str], dict[str, str]]:
     """Build display labels and marker lookup maps.
 
     Parameters
@@ -188,8 +188,8 @@ def build_label_maps(
     """
     marker_names = list((fitted.panel.markers or {}).keys())
 
-    label_to_marker: Dict[str, str] = {}
-    pop_labels: List[str] = []
+    label_to_marker: dict[str, str] = {}
+    pop_labels: list[str] = []
     seen = set()
 
     for marker_name in marker_names:
@@ -202,12 +202,12 @@ def build_label_maps(
         pop_labels.append(label)
         label_to_marker[label] = marker_name
 
-    marker_to_label: Dict[str, str] = {
+    marker_to_label: dict[str, str] = {
         marker_name: label
         for label, marker_name in label_to_marker.items()
     }
 
-    marker_to_pop: Dict[str, str] = {
+    marker_to_pop: dict[str, str] = {
         marker_name: label
         for label, marker_name in label_to_marker.items()
     }
@@ -217,8 +217,8 @@ def build_label_maps(
 
 def build_gate_options(
     fitted,
-    pop_labels: List[str],
-) -> List[str]:
+    pop_labels: list[str],
+) -> list[str]:
     """Build selectable gate labels.
 
     Parameters
@@ -235,7 +235,7 @@ def build_gate_options(
     """
     can_singlets = bool(fitted.panel.fsc_a and fitted.panel.fsc_h)
 
-    gate_options: List[str] = ["All Cells"]
+    gate_options: list[str] = ["All Cells"]
 
     if can_singlets:
         gate_options.append("Singlets")
@@ -246,7 +246,7 @@ def build_gate_options(
     return gate_options
 
 
-def make_display_label_fn(marker_to_label: Dict[str, str]):
+def make_display_label_fn(marker_to_label: dict[str, str]):
     """Create a function that maps internal labels to display labels.
 
     Parameters
@@ -284,9 +284,9 @@ def make_display_label_fn(marker_to_label: Dict[str, str]):
 def build_cutoff_by_gate(
     *,
     fitted,
-    gate_options: List[str],
-    label_to_marker: Dict[str, str],
-) -> Dict[str, float]:
+    gate_options: list[str],
+    label_to_marker: dict[str, str],
+) -> dict[str, float]:
     """Build IgG cutoff values keyed by display gate label.
 
     Parameters
@@ -303,7 +303,7 @@ def build_cutoff_by_gate(
     dict
         Mapping from display gate label to IgG cutoff.
     """
-    cutoff_by_gate: Dict[str, float] = {}
+    cutoff_by_gate: dict[str, float] = {}
 
     for gate in gate_options:
         if gate in CORE_GATES:
@@ -321,8 +321,8 @@ def build_metrics_maps(
     *,
     ds,
     results,
-    marker_to_label: Dict[str, str],
-) -> tuple[Dict[str, Dict[str, Dict[str, Any]]], Dict[str, Dict[str, Dict[str, Any]]]]:
+    marker_to_label: dict[str, str],
+) -> tuple[dict[str, dict[str, dict[str, Any]]], dict[str, dict[str, dict[str, Any]]]]:
     """Build sample-level and file-level metric lookup maps.
 
     Parameters
@@ -344,16 +344,16 @@ def build_metrics_maps(
     """
     display_label = make_display_label_fn(marker_to_label)
 
-    sample_combined_metrics_by_name: Dict[str, Dict[str, Dict[str, Any]]] = {}
-    file_metrics_by_key: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    sample_combined_metrics_by_name: dict[str, dict[str, dict[str, Any]]] = {}
+    file_metrics_by_key: dict[str, dict[str, dict[str, Any]]] = {}
 
-    for ds_sample, sample_result in zip(ds.samples, results):
+    for ds_sample, sample_result in zip(ds.samples, results, strict=False):
         sample_combined_metrics_by_name[ds_sample.name] = {
             display_label(pop.label): population_result_to_dict(pop, display_label)
             for pop in sample_result.combined
         }
 
-        for fp, file_result in zip(ds_sample.file_paths, sample_result.per_file):
+        for fp, file_result in zip(ds_sample.file_paths, sample_result.per_file, strict=False):
             file_metrics_by_key[norm_path(fp)] = {
                 display_label(pop.label): population_result_to_dict(
                     pop,
@@ -365,7 +365,7 @@ def build_metrics_maps(
     return sample_combined_metrics_by_name, file_metrics_by_key
 
 
-def gate_mask_downsampled(entry: Dict[str, Any], gate: str) -> np.ndarray:
+def gate_mask_downsampled(entry: dict[str, Any], gate: str) -> np.ndarray:
     """Return the downsampled mask for a selected gate.
 
     Parameters
@@ -419,7 +419,7 @@ def gate_mask_downsampled(entry: Dict[str, Any], gate: str) -> np.ndarray:
 
 def collect_plot_series(
     *,
-    plot_cache: Dict[str, Any],
+    plot_cache: dict[str, Any],
     selected_key: str,
     gate: str,
     role: str,
@@ -428,7 +428,7 @@ def collect_plot_series(
     only_selected: bool,
     max_points_final: int,
     max_line_values: int,
-) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """Collect scatter and line-series data for a plot.
 
     Parameters
@@ -469,9 +469,9 @@ def collect_plot_series(
             if cache_entry.get("role") == role
         ]
 
-    xs: List[np.ndarray] = []
-    ys: List[np.ndarray] = []
-    pos: List[np.ndarray] = []
+    xs: list[np.ndarray] = []
+    ys: list[np.ndarray] = []
+    pos: list[np.ndarray] = []
 
     for key in keys:
         cache_entry = plot_cache[key]
@@ -552,7 +552,7 @@ def collect_plot_series(
     return scatter, line
 
 
-def population_x_label(pop_label: str, pop_to_marker: Dict[str, str]) -> str:
+def population_x_label(pop_label: str, pop_to_marker: dict[str, str]) -> str:
     """Build an x-axis label for a population marker plot.
 
     Parameters

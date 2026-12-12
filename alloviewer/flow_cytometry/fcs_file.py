@@ -1,8 +1,9 @@
+"""Read FCS events and their acquisition metadata."""
 from __future__ import annotations
 
 import os
 import warnings
-from typing import Literal, Optional, Union
+from typing import Literal
 
 import numpy as np
 import pandas as pd
@@ -22,10 +23,6 @@ from .matrix import Matrix
 
 class FCSFile:
     """Intermediate representation of an FCS sample file.
-
-    The class loads an FCS file from disk, parses metadata and channel
-    information, processes raw events, extracts or creates a compensation
-    matrix, and stores compensated events.
 
     Parameters
     ----------
@@ -63,14 +60,34 @@ class FCSFile:
         Compensation matrix.
     compensation_status : str
         Current compensation status.
+
+    Notes
+    -----
+    The class loads an FCS file from disk, parses metadata and channel
+    information, processes raw events, extracts or creates a compensation
+    matrix, and stores compensated events.
     """
 
     def __init__(
         self,
         file_dir: str,
-        subsample: Optional[int] = None,
+        subsample: int | None = None,
         truncate_max_range: bool = True,
     ) -> None:
+        """Load FCS events and metadata, prepare channels, and initialize compensation state.
+
+        Parameters
+        ----------
+        file_dir : str
+            Path to the FCS file.
+        subsample : int or None, optional
+            Number of events to randomly sample. If ``None``, all events are kept.
+            If the requested number is larger than the available event count, all
+            events are kept. Default is ``None``.
+        truncate_max_range : bool, optional
+            Whether to clip event values that exceed the channel range defined in
+            the FCS metadata. The default is ``True``.
+        """
         self.original_filename = os.path.basename(file_dir)
 
         raw_data = self._load_fcs_file_from_disk(
@@ -338,7 +355,7 @@ class FCSFile:
     def _parse_and_process_original_events(
         self,
         fcs_data: FlowData,
-        subsample: Optional[int],
+        subsample: int | None,
         truncate_max_range: bool,
     ) -> np.ndarray:
         """Parse, optionally subsample, and process raw events.
@@ -510,7 +527,7 @@ class FCSFile:
         for (decades, log0), channel_number, channel_range in zip(
             self.channels["pne"],
             self.channels["channel_numbers"],
-            self.channels["pnr"],
+            self.channels["pnr"], strict=False,
         ):
             if decades > 0:
                 events[:, channel_number - 1] = (
@@ -725,7 +742,7 @@ class FCSFile:
     def _parse_channel_range(
         self,
         channel_number: str,
-    ) -> Union[int, float]:
+    ) -> int | float:
         """Parse the PnR channel range.
 
         Parameters
@@ -821,7 +838,7 @@ class FCSFile:
         """
         return fcs_data.text
 
-    def _parse_fcs_version(self, fcs_data: FlowData) -> Optional[str]:
+    def _parse_fcs_version(self, fcs_data: FlowData) -> str | None:
         """Return the FCS version from the file header.
 
         Parameters

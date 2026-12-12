@@ -1,33 +1,45 @@
+"""Plot validation measurements and an example simulated tile."""
 import os
-import pandas as pd
-import numpy as np
+
 import h5py
-from matplotlib import pyplot as plt
-from matplotlib.gridspec import GridSpec, SubplotSpec
-
-from matplotlib.figure import Figure
-from matplotlib.axes import Axes
-
+import numpy as np
+import pandas as pd
 import seaborn as sns
-
-from typing import Any
-
-from .figure_data_generation import (
-    fetch_image_with_targets,
-    segment_image_unet,
-    get_validation_data
-)
-
+from matplotlib import pyplot as plt
+from matplotlib.axes import Axes
+from matplotlib.figure import Figure
+from matplotlib.gridspec import GridSpec, SubplotSpec
 from mpl_toolkits.axes_grid1.inset_locator import zoomed_inset_axes
 
-from alloviewer.image_analysis.segmenter import SegmenterUNet
 from alloviewer.image_analysis.config import UNET_CONFIG
+from alloviewer.image_analysis.segmenter import SegmenterUNet
 
 from . import figure_config as cfg
 from . import figure_utils as utils
+from .figure_data_generation import (
+    fetch_image_with_targets,
+    get_validation_data,
+    segment_image_unet,
+)
+
 
 def _load_original_rgb(h5_path: str, index: int, tile_idx: int) -> np.ndarray:
-    """Load the original simulated RGB tile without intensity modification."""
+    """Read a simulated tile without intensity adjustment.
+
+    Parameters
+    ----------
+    h5_path : str
+        HDF5 file containing the imgs dataset.
+    index : int
+        Sample within the dataset.
+    tile_idx : int
+        Index of the tile within the selected scene.
+
+    Returns
+    -------
+    numpy.ndarray
+        Finite float32 RGB array with channels last and values in [0, 1].
+    """
 
     with h5py.File(h5_path, "r") as h5:
         raw = np.asarray(h5["imgs"][index])
@@ -64,9 +76,47 @@ def _generate_main_figure(
     
 ):
 
+    """Assemble and save the figure showing UNet validation metrics and predicted target maps.
+
+    Parameters
+    ----------
+    data : pandas.DataFrame
+        Input data consumed by this analysis or plotting operation.
+    img : numpy.ndarray
+        Input image array.
+    tgts : numpy.ndarray
+        Target arrays aligned with the corresponding image tiles.
+    preds : numpy.ndarray
+        Model predictions aligned with the corresponding image tiles.
+    figure_output_dir : str
+        Directory in which the figure files are written. Default is ``''``.
+    figure_name : str
+        Base name used for the output figure files. Default is ``''``.
+
+    Notes
+    -----
+    Creates Matplotlib subplots and writes the figure outputs selected in this module. Figure input data is supplied by the enclosing preparation workflow.
+    """
     def generate_subfigure_a(
         fig: Figure, ax: Axes, gs: SubplotSpec, subfigure_label
     ) -> None:
+        """Draw panel A of Figure S6 on the supplied figure and subplot grid.
+
+        Parameters
+        ----------
+        fig : Figure
+            Matplotlib figure containing the subplot grid.
+        ax : Axes
+            Matplotlib axis receiving the plot or formatting changes.
+        gs : SubplotSpec
+            Subplot specification defining the area available to this panel.
+        subfigure_label : str or None
+            Panel label drawn next to the subplot.
+
+        Notes
+        -----
+        Uses the panel data and display settings prepared by this module. Adds artists to the supplied Matplotlib figure.
+        """
         ax.axis("off")
         utils.figure_label(ax, subfigure_label, x=0)
         fig_sgs = gs.subgridspec(1, 4)
@@ -108,6 +158,23 @@ def _generate_main_figure(
         fig: Figure, ax: Axes, gs: SubplotSpec, subfigure_label
     ) -> None:
         # Label + prepare subgrid
+        """Draw panel B of Figure S6 on the supplied figure and subplot grid.
+
+        Parameters
+        ----------
+        fig : Figure
+            Matplotlib figure containing the subplot grid.
+        ax : Axes
+            Matplotlib axis receiving the plot or formatting changes.
+        gs : SubplotSpec
+            Subplot specification defining the area available to this panel.
+        subfigure_label : str or None
+            Panel label drawn next to the subplot.
+
+        Notes
+        -----
+        Uses the panel data and display settings prepared by this module. Adds artists to the supplied Matplotlib figure.
+        """
         ax.axis("off")
         utils.figure_label(ax, subfigure_label, x=0)
     
@@ -134,6 +201,20 @@ def _generate_main_figure(
             centers = [tuple(map(int, c)) for c in inset_centers]
     
         def _add_inset_top_right(ax_in, arr, center, is_target: bool):
+            """Draw a top-right zoomed crop centered on the supplied image coordinates.
+
+            Parameters
+            ----------
+            ax_in : matplotlib.axes.Axes
+                Matplotlib axis receiving the inset.
+            arr : numpy.ndarray
+                Image or label array with spatial dimensions first and optional trailing channels.
+            center : tuple of float
+                Center coordinates in (row, column) order, in pixels.
+            is_target : bool
+                Whether the displayed array is a target mask and requires discrete-label
+                interpolation.
+            """
             cy, cx = center
             half = inset_box_px // 2
             y0 = int(np.clip(cy - half, 0, arr.shape[0] - 1))
@@ -241,6 +322,21 @@ def figure_S6_generation(
     **kwargs
 ):
 
+    """Load the small UNet test example and generate Figure S6.
+
+    Parameters
+    ----------
+    figure_output_dir : str
+        Destination directory for the rendered figures.
+    model_output_dir : str
+        Directory containing the trained model checkpoints.
+    validation_results_dir : str
+        Directory containing the saved validation results.
+    h5_path : str
+        Directory containing the simulated HDF5 datasets.
+    **kwargs : dict
+        Additional options accepted by the shared figure-generation interface.
+    """
     data = get_validation_data(validation_results_dir,
                                mode = "testing",
                                unet_size = "small",

@@ -1,23 +1,22 @@
+"""Apply quality filters to cytometry events."""
 from __future__ import annotations
 
 from dataclasses import asdict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 import numpy as np
 from sklearn.mixture import GaussianMixture
 
+from alloviewer.flow_cytometry.fcs_file import FCSFile
+from alloviewer.flow_cytometry.panel import Panel
+
 from ._utils import freeze_mapping
 from .config import QCConfig, SingletMode
 from .types import QCResult
-from alloviewer.flow_cytometry.fcs_file import FCSFile
-from alloviewer.flow_cytometry.panel import Panel
 
 
 class QCGater:
     """Quality-control gater for FCS event data.
-
-    The QC stage applies edge-event filtering, optional singlet gating, and
-    returns the resulting QC mask.
 
     Parameters
     ----------
@@ -32,14 +31,28 @@ class QCGater:
         Panel used for channel lookup.
     config : QCConfig
         Quality-control configuration.
+
+    Notes
+    -----
+    The QC stage applies edge-event filtering, optional singlet gating, and
+    returns the resulting QC mask.
     """
 
     def __init__(self, panel: Panel, config: QCConfig) -> None:
+        """Store the panel and QC settings used for event filtering.
+
+        Parameters
+        ----------
+        panel : Panel
+            Panel definition containing scatter-channel assignments.
+        config : QCConfig
+            Flow-cytometry gating and clustering configuration.
+        """
         self.panel = panel
         self.config = config
 
         self._cfg_token = freeze_mapping(asdict(self.config))
-        self._cache: Dict[Tuple[int, Tuple], QCResult] = {}
+        self._cache: dict[tuple[int, tuple], QCResult] = {}
 
     def _events(self, fcs: FCSFile) -> np.ndarray:
         """Return events from the configured source.
@@ -155,7 +168,7 @@ class QCGater:
         self,
         fcs: FCSFile,
         events: np.ndarray,
-        mask_in: Optional[np.ndarray] = None,
+        mask_in: np.ndarray | None = None,
     ) -> np.ndarray:
         """Remove events at scatter-channel acquisition boundaries.
 
@@ -166,7 +179,7 @@ class QCGater:
         events : numpy.ndarray
             Event matrix.
         mask_in : numpy.ndarray or None, optional
-            Optional input mask. If ``None``, all events are considered.
+            Optional input mask. If ``None``, all events are considered. Default is ``None``.
 
         Returns
         -------
@@ -203,8 +216,8 @@ class QCGater:
         fsc_a: np.ndarray,
         fsc_h: np.ndarray,
         *,
-        mode: Optional[SingletMode] = None,
-    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+        mode: SingletMode | None = None,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
         """Gate singlets from FSC-A and FSC-H values.
 
         Parameters
@@ -214,7 +227,7 @@ class QCGater:
         fsc_h : numpy.ndarray
             Forward-scatter height values.
         mode : SingletMode or None, optional
-            Singlet gating mode. If ``None``, the configured mode is used.
+            Singlet gating mode. If ``None``, the configured mode is used. Default is ``None``.
 
         Returns
         -------
@@ -272,7 +285,7 @@ class QCGater:
         fsc_h: np.ndarray,
         *,
         valid: np.ndarray,
-    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+    ) -> tuple[np.ndarray, dict[str, Any]]:
         """Gate singlets using a MAD band on log-transformed FSC values.
 
         Parameters
@@ -330,7 +343,7 @@ class QCGater:
         fsc_h: np.ndarray,
         *,
         valid: np.ndarray,
-    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+    ) -> tuple[np.ndarray, dict[str, Any]]:
         """Gate singlets using a Gaussian mixture model.
 
         Parameters
@@ -475,7 +488,7 @@ class QCGater:
         fsc_h: np.ndarray,
         *,
         valid: np.ndarray,
-    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+    ) -> tuple[np.ndarray, dict[str, Any]]:
         """Gate singlets with GMM followed by a tightened MAD band.
 
         Parameters
@@ -629,7 +642,7 @@ class QCGater:
         self,
         fcs: FCSFile,
         *,
-        singlet_mode: Optional[SingletMode] = None,
+        singlet_mode: SingletMode | None = None,
     ) -> QCResult:
         """Compute QC masks for one FCS file.
 
@@ -638,7 +651,7 @@ class QCGater:
         fcs : FCSFile
             FCS file object.
         singlet_mode : SingletMode or None, optional
-            Optional singlet mode override.
+            Optional singlet mode override. Default is ``None``.
 
         Returns
         -------
@@ -657,7 +670,7 @@ class QCGater:
         if hit is not None:
             return hit
 
-        notes: List[str] = []
+        notes: list[str] = []
         events = self._events(fcs)
 
         if events is None:
@@ -665,7 +678,7 @@ class QCGater:
 
         mask_edge = self.gate_edge_events(fcs, events)
 
-        mask_sing: Optional[np.ndarray] = None
+        mask_sing: np.ndarray | None = None
 
         if self.panel.fsc_a and self.panel.fsc_h:
             try:

@@ -1,12 +1,12 @@
+"""Interpret channel names and assemble panel definitions."""
 import os
 import re
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Literal
 
 from flowio import FlowData
 from pydantic import BaseModel
 
 from .panel import Panel
-
 
 ChannelRole = Literal["IgG Marker", "Population Marker", "Scatter", "Time"]
 
@@ -24,6 +24,17 @@ class PanelRow(BaseModel):
         Antibody or marker name, usually derived from the PnS value.
     population : str, optional
         User-facing population label linked to the marker.
+
+    Attributes
+    ----------
+    channel : str
+        FCS channel name, usually the PnN value.
+    role : ChannelRole
+        Functional role assigned to the channel.
+    antibody : str, optional
+        Antibody or marker name, usually derived from the PnS value. Default is ``''``.
+    population : str, optional
+        User-facing population label linked to the marker. Default is ``''``.
     """
 
     channel: str
@@ -32,12 +43,12 @@ class PanelRow(BaseModel):
     population: str = ""
 
 
-_PANEL_CACHE: Dict[
-    Tuple[str, int, int],
-    Tuple[Tuple[Tuple[str, str], ...], List[PanelRow]],
+_PANEL_CACHE: dict[
+    tuple[str, int, int],
+    tuple[tuple[tuple[str, str], ...], list[PanelRow]],
 ] = {}
 
-_MARKER_TO_POP: List[Tuple[re.Pattern, str]] = [
+_MARKER_TO_POP: list[tuple[re.Pattern, str]] = [
     (re.compile(r"\bCD3\b", re.IGNORECASE), "T-cells"),
     (re.compile(r"\bCD4\b", re.IGNORECASE), "CD4-T-cells"),
     (re.compile(r"\bCD8\b", re.IGNORECASE), "CD8-T-cells"),
@@ -52,7 +63,7 @@ _MARKER_TO_POP: List[Tuple[re.Pattern, str]] = [
 ]
 
 
-def guess_role(pnn: str, pns: Optional[str] = None) -> ChannelRole:
+def guess_role(pnn: str, pns: str | None = None) -> ChannelRole:
     """Infer a channel role from FCS channel labels.
 
     Parameters
@@ -60,7 +71,7 @@ def guess_role(pnn: str, pns: Optional[str] = None) -> ChannelRole:
     pnn : str
         FCS PnN channel name.
     pns : str or None, optional
-        FCS PnS channel description.
+        FCS PnS channel description. Default is ``None``.
 
     Returns
     -------
@@ -87,7 +98,7 @@ def guess_role(pnn: str, pns: Optional[str] = None) -> ChannelRole:
 
 def guess_population_name(
     pnn: str,
-    pns: Optional[str],
+    pns: str | None,
     role: ChannelRole,
 ) -> str:
     """Infer a population label for a channel.
@@ -140,7 +151,7 @@ def is_time_channel(pnn: str) -> bool:
     return bool(re.fullmatch(r"\s*time\s*", (pnn or ""), flags=re.IGNORECASE))
 
 
-def _file_key(path: str) -> Tuple[str, int, int]:
+def _file_key(path: str) -> tuple[str, int, int]:
     """Build a cache key for an FCS file.
 
     Parameters
@@ -158,7 +169,7 @@ def _file_key(path: str) -> Tuple[str, int, int]:
     return p, int(st.st_mtime_ns), int(st.st_size)
 
 
-def _sanitize_pns(pns: Optional[str]) -> str:
+def _sanitize_pns(pns: str | None) -> str:
     """Normalize a PnS value.
 
     Parameters
@@ -179,7 +190,7 @@ def _sanitize_pns(pns: Optional[str]) -> str:
 
 def _extract_panel_rows_from_fcs(
     abs_path: str,
-) -> Tuple[Tuple[Tuple[str, str], ...], List[PanelRow]]:
+) -> tuple[tuple[tuple[str, str], ...], list[PanelRow]]:
     """Extract panel setup rows from FCS text metadata.
 
     Parameters
@@ -210,8 +221,8 @@ def _extract_panel_rows_from_fcs(
     ch_dict = fcs.channels
     ch_keys = sorted(ch_dict.keys(), key=lambda k: int(k))
 
-    signature: List[Tuple[str, str]] = []
-    rows: List[PanelRow] = []
+    signature: list[tuple[str, str]] = []
+    rows: list[PanelRow] = []
 
     for k in ch_keys:
         info = ch_dict[k]
@@ -234,7 +245,7 @@ def _extract_panel_rows_from_fcs(
 
 def get_panel_rows_cached(
     path: str,
-) -> Tuple[Tuple[Tuple[str, str], ...], List[PanelRow]]:
+) -> tuple[tuple[tuple[str, str], ...], list[PanelRow]]:
     """Return cached panel rows for an FCS file.
 
     Parameters
@@ -288,7 +299,7 @@ def _get(r: Any, key: str, default: str = "") -> str:
     return str(getattr(r, key, default) or default)
 
 
-def build_panel_from_rows(panel_rows: List[Any]) -> Tuple["Panel", Dict[str, str]]:
+def build_panel_from_rows(panel_rows: list[Any]) -> tuple["Panel", dict[str, str]]:
     """Build a panel and marker-to-population map from panel rows.
 
     Parameters
@@ -334,7 +345,7 @@ def build_panel_from_rows(panel_rows: List[Any]) -> Tuple["Panel", Dict[str, str
 
     igg_channel = igg_rows[0]["channel"]
 
-    def pick(name: str) -> Optional[str]:
+    def pick(name: str) -> str | None:
         """Return a channel matching a preferred scatter name.
 
         Parameters
@@ -361,8 +372,8 @@ def build_panel_from_rows(panel_rows: List[Any]) -> Tuple["Panel", Dict[str, str
     fsc_h = pick("FSC-H")
     ssc_a = pick("SSC-A")
 
-    markers: Dict[str, str] = {}
-    marker_to_population: Dict[str, str] = {}
+    markers: dict[str, str] = {}
+    marker_to_population: dict[str, str] = {}
 
     for r in rows:
         if r["role"] != "Population Marker":

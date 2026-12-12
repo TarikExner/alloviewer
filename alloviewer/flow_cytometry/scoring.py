@@ -1,6 +1,7 @@
+"""Map signal percentages and ratios to flow scores and verdicts."""
 from __future__ import annotations
 
-from typing import Iterable, Optional
+from collections.abc import Iterable
 
 from .config import (
     DEFAULT_RATIO_SCORE_RULES,
@@ -12,7 +13,7 @@ from .config import (
 
 def pct_to_rule(
     pct: float,
-    rules: Optional[Iterable[ScoreRule]] = None,
+    rules: Iterable[ScoreRule] | None = None,
 ) -> ScoreRule:
     """Map a percentage to the highest matching score rule.
 
@@ -48,7 +49,7 @@ def pct_to_rule(
 
 def pct_to_score_verdict(
     pct: float,
-    rules: Optional[Iterable[ScoreRule]] = None,
+    rules: Iterable[ScoreRule] | None = None,
 ) -> tuple[int, str]:
     """Map a percentage to a numeric score and verdict.
 
@@ -70,7 +71,7 @@ def pct_to_score_verdict(
 
 def ratio_to_rule(
     ratio: float,
-    rules: Optional[Iterable[RatioRule]] = None,
+    rules: Iterable[RatioRule] | None = None,
 ) -> RatioRule:
     """Map a ratio to the highest matching ratio rule.
 
@@ -106,7 +107,7 @@ def ratio_to_rule(
 
 def ratio_to_score_verdict(
     ratio: float,
-    rules: Optional[Iterable[RatioRule]] = None,
+    rules: Iterable[RatioRule] | None = None,
 ) -> tuple[int, str]:
     """Map a ratio to a numeric score and verdict.
 

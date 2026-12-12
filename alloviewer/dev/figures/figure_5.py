@@ -1,35 +1,36 @@
+"""Plot flow gating examples, agreement scores and IgG decisions."""
 import json
 import os
 import warnings
-from typing import Any, Optional
+from typing import Any
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
-import matplotlib.pyplot as plt
-
-from PIL import Image
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 from matplotlib.gridspec import GridSpec, SubplotSpec
 from matplotlib.ticker import FuncFormatter, MaxNLocator
+from PIL import Image
 from sklearn.metrics import confusion_matrix
 
+from alloviewer.dev.validation.flow_validation import (
+    _compute_qc_and_lymphocyte_metrics,
+    _read_csv,
+)
 from alloviewer.flow_cytometry.fcs_file import FCSFile
 from alloviewer.flow_cytometry.gating.clusterers import default_clusterer_factory
-from alloviewer.flow_cytometry.gating.clustering import fit_clustering, predict_file_in_mask
+from alloviewer.flow_cytometry.gating.clustering import (
+    fit_clustering,
+    predict_file_in_mask,
+)
 from alloviewer.flow_cytometry.gating.config import GatingConfig, PARCConfig
 from alloviewer.flow_cytometry.gating.labeling import label_clusters
 from alloviewer.flow_cytometry.panel import Panel
 
-from alloviewer.dev.validation.flow_validation import (
-    _read_csv,
-    _compute_qc_and_lymphocyte_metrics,
-)
-
 from . import figure_config as cfg
 from . import figure_utils as utils
-
 
 # Use the same clustering algorithm and parameters as the production pipeline.
 # This reads GatingConfig defaults rather than selecting the best sweep result.
@@ -71,6 +72,28 @@ PANEL = Panel(
 
 
 def _events_to_dataframe(events: Any, fcs: FCSFile) -> pd.DataFrame:
+    """Convert a two-dimensional event array to a channel-labeled DataFrame.
+
+    Parameters
+    ----------
+    events : Any
+        Event matrix with one row per event and one column per measurement channel.
+    fcs : FCSFile
+        Loaded FCSFile or compatible event and channel container.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Event rows with channel names as column headings.
+
+    Raises
+    ------
+    TypeError
+        Unsupported events type: {type(events)}
+    ValueError
+        Expected 2D events array, got shape {events.shape} Mismatch between event columns
+        and FCS channels: {events.shape[1]} vs {len(channel_names)}
+    """
     if isinstance(events, pd.DataFrame):
         return events.copy()
 
@@ -92,6 +115,20 @@ def _events_to_dataframe(events: Any, fcs: FCSFile) -> pd.DataFrame:
 
 
 def _k_formatter(x, pos):
+    """Format tick values with a k suffix for thousands.
+
+    Parameters
+    ----------
+    x : object
+        Scalar value to format or convert using the helper's stated rules.
+    pos : object
+        Accepted by the interface but not read by this implementation.
+
+    Returns
+    -------
+    str
+        Tick values with a k suffix for thousands.
+    """
     if abs(x) < 1e-12:
         return "0"
     if abs(x) >= 1000:
@@ -107,6 +144,24 @@ def _subsample_xy(
     n_max: int,
     rng: np.random.Generator,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Subsample paired coordinate vectors with shared random indices.
+
+    Parameters
+    ----------
+    x : numpy.ndarray
+        First numeric vector aligned elementwise with the other vector.
+    y : numpy.ndarray
+        Second numeric vector aligned elementwise with the other vector.
+    n_max : int
+        Maximum number of paired points retained.
+    rng : np.random.Generator
+        NumPy random-number generator used for sampling.
+
+    Returns
+    -------
+    tuple[numpy.ndarray, numpy.ndarray]
+        Paired coordinate vectors selected with the same indices.
+    """
     if x.size <= n_max:
         return x, y
 
@@ -115,12 +170,42 @@ def _subsample_xy(
 
 
 def _prepare_panel_a_image(panel_a_image_path: str) -> np.ndarray:
+    """Load the panel-A illustration as a NumPy array.
+
+    Parameters
+    ----------
+    panel_a_image_path : str
+        Path to the image displayed in panel A.
+
+    Returns
+    -------
+    numpy.ndarray
+        The panel-A illustration as a NumPy array.
+    """
     return np.asarray(Image.open(panel_a_image_path))
 
 
 def _select_default_setting_from_summary(summary_df: pd.DataFrame) -> pd.DataFrame:
-    """Find the production PARC default in the saved parameter sweep.
+    """Identify the saved production PARC configuration.
 
+    Parameters
+    ----------
+    summary_df : pandas.DataFrame
+        Flow validation summary by experiment, gate and algorithm setting.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Single row containing the algorithm and parameter JSON for the configured
+        resolution.
+
+    Raises
+    ------
+    ValueError
+        Required columns are missing or the configured default is not unique.
+
+    Notes
+    -----
     Do not select the setting with the highest validation F1: Figure 5 should
     report results for the configuration actually used by AlloViewer.
     """
@@ -132,6 +217,18 @@ def _select_default_setting_from_summary(summary_df: pd.DataFrame) -> pd.DataFra
     settings = summary_df[["algorithm", "algorithm_params_json"]].drop_duplicates()
 
     def is_default(row: pd.Series) -> bool:
+        """Check the production algorithm and numeric resolution.
+
+        Parameters
+        ----------
+        row : pandas.Series
+            Current setting or sample record.
+
+        Returns
+        -------
+        bool
+            True when both settings match the Figure 5 constants.
+        """
         if str(row["algorithm"]).lower() != FIGURE_5_ALGORITHM:
             return False
         params = json.loads(row["algorithm_params_json"])
@@ -154,6 +251,20 @@ def _prepare_panel_c_data(
     metrics_df: pd.DataFrame,
     summary_df: pd.DataFrame,
 ) -> pd.DataFrame:
+    """Select production-setting gate measurements for panel C.
+
+    Parameters
+    ----------
+    metrics_df : pandas.DataFrame
+        Per-file flow gate scores.
+    summary_df : pandas.DataFrame
+        Flow validation summary by experiment, gate and algorithm setting.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Gate scores with plotting labels for the selected setting.
+    """
     required_metric_cols = {
         "dataset",
         "experiment",
@@ -220,8 +331,22 @@ def _prepare_panel_c_igg_decisions(
     igg_df: pd.DataFrame,
     summary_df: pd.DataFrame,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Apply editable IgG median-ratio cutoffs to the selected model only.
+    """Compare reference and predicted decisions using the selected IgG cutoffs.
 
+    Parameters
+    ----------
+    igg_df : pandas.DataFrame
+        Manual and automated IgG median ratios by sample and lineage.
+    summary_df : pandas.DataFrame
+        Flow validation summary by experiment, gate and algorithm setting.
+
+    Returns
+    -------
+    tuple[pandas.DataFrame, pandas.DataFrame]
+        Selected rows with decisions and the corresponding confusion summaries.
+
+    Notes
+    -----
     The reference is the manual-gate median ratio, not a separate clinical
     diagnosis. Each (center, experiment, sample, cell type) contributes at most
     one observation. Controls are excluded from the decision matrix.
@@ -262,6 +387,23 @@ def _prepare_panel_c_igg_decisions(
         raise ValueError(f"Repeated sample/cell-type rows in the selected setting: {examples}")
 
     def cutoff_for(row: pd.Series) -> float:
+        """Resolve a sample override before the site and cell-type default.
+
+        Parameters
+        ----------
+        row : pandas.Series
+            Current setting or sample record.
+
+        Returns
+        -------
+        float
+            Positive finite cutoff for the ratio comparison.
+
+        Raises
+        ------
+        ValueError
+            The selected cutoff is missing, nonfinite or nonpositive.
+        """
         center, experiment, sample, cell_type = (
             str(row["dataset"]), str(row["experiment"]),
             str(row["sample"]), str(row["cell_type"]),
@@ -338,6 +480,27 @@ def _prepare_panel_b_data(
     algorithm: str = "parc",
     resolution_parameter: float = FIGURE_5_RESOLUTION_PARAMETER,
 ) -> dict[str, Any]:
+    """Prepare the sample and gate views for the flow example.
+
+    Parameters
+    ----------
+    data_dir : str
+        Root of the example flow experiment.
+    experiment : str
+        Experiment folder name.
+    sample_name : str
+        FCS filename to illustrate.
+    algorithm : str, optional
+        Clustering algorithm for the example. Default is ``'parc'``.
+    resolution_parameter : float, optional
+        Clustering resolution for the example. Default is
+        ``FIGURE_5_RESOLUTION_PARAMETER``.
+
+    Returns
+    -------
+    dict[str, Any]
+        Experiment, sample, configuration, panel data and IgG values across events.
+    """
     config = GatingConfig(
         clusterer=PARCConfig(resolution_parameter=resolution_parameter)
     )
@@ -533,6 +696,25 @@ def _generate_subfigure_a(
     subfigure_label: str,
     panel_a_image: np.ndarray,
 ) -> None:
+    """Draw panel A of Figure 5 on the supplied figure and subplot grid.
+
+    Parameters
+    ----------
+    fig : Figure
+        Matplotlib figure containing the subplot grid.
+    ax : Axes
+        Matplotlib axis receiving the plot or formatting changes.
+    gs : SubplotSpec
+        Subplot specification defining the area available to this panel.
+    subfigure_label : str
+        Panel label drawn next to the subplot.
+    panel_a_image : numpy.ndarray
+        Loaded image displayed in panel A.
+
+    Notes
+    -----
+    Uses the panel data and display settings prepared by this module. Adds artists to the supplied Matplotlib figure.
+    """
     ax.axis("off")
     utils.figure_label(ax, subfigure_label, x=0)
 
@@ -564,6 +746,53 @@ def _generate_subfigure_b(
     max_points_per_layer: int = 500,
     random_state: int = 42,
 ) -> None:
+    """Draw panel B of Figure 5 on the supplied figure and subplot grid.
+
+    Parameters
+    ----------
+    fig : Figure
+        Matplotlib figure containing the subplot grid.
+    ax : Axes
+        Matplotlib axis receiving the plot or formatting changes.
+    gs : SubplotSpec
+        Subplot specification defining the area available to this panel.
+    subfigure_label : str
+        Panel label drawn next to the subplot.
+    plot_data : dict[str, Any]
+        Prepared coordinates, labels, and gate information used for plotting.
+    black_dot_size : float
+        Marker area for the background event layer. Default is ``3.5``.
+    black_dot_alpha : float
+        Opacity of the background event layer. Default is ``0.35``.
+    gt_point_size : float
+        Marker area for ground-truth event points. Default is ``4.0``.
+    pred_point_size : float
+        Marker area for predicted event points. Default is ``4.0``.
+    gt_point_alpha : float
+        Opacity of ground-truth event points. Default is ``0.35``.
+    pred_point_alpha : float
+        Opacity of predicted event points. Default is ``0.35``.
+    kde_levels : int
+        Number or sequence of contour levels used for kernel-density plotting. Default is
+        ``6``.
+    kde_thresh : float
+        Lower density threshold passed to the kernel-density plot. Default is ``0.1``.
+    kde_bw_adjust : float
+        Bandwidth multiplier for the kernel-density estimate. Default is ``1.0``.
+    kde_linewidth : float
+        Line width of the density contours. Default is ``1.0``.
+    biex_linthresh : float
+        Linear-region threshold used for the biexponential-style axis scale. Default is
+        ``100.0``.
+    max_points_per_layer : int
+        Maximum sampled points rendered in each scatter layer. Default is ``500``.
+    random_state : int
+        Random seed used by fitting and sampling steps. Default is ``42``.
+
+    Notes
+    -----
+    Uses the panel data and display settings prepared by this module. Adds artists to the supplied Matplotlib figure.
+    """
     ax.axis("off")
     utils.figure_label(ax, subfigure_label, x=0)
 
@@ -587,7 +816,7 @@ def _generate_subfigure_b(
     ax_igg = axes[1, 2]
     ax_medians = axes[1, 3]
 
-    for sub_ax, panel in zip(scatter_axes, panels):
+    for sub_ax, panel in zip(scatter_axes, panels, strict=False):
         x = np.asarray(panel["x"])
         y = np.asarray(panel["y"])
         mask_gt = np.asarray(panel["gt_mask"], dtype=bool)
@@ -838,6 +1067,23 @@ def _generate_subfigure_c(
     plot_df: pd.DataFrame,
     confusion_df: pd.DataFrame,
 ) -> None:
+    """Plot gate scores and IgG decision comparisons.
+
+    Parameters
+    ----------
+    fig : Figure
+        Matplotlib figure receiving the panel.
+    ax : Axes
+        Axes on which to draw or position the panel label.
+    gs : SubplotSpec
+        Subplot slot for this panel and its child axes.
+    subfigure_label : str
+        Letter displayed beside the panel.
+    plot_df : pandas.DataFrame
+        Prepared records with display labels for the panel.
+    confusion_df : pandas.DataFrame
+        IgG classification counts by group.
+    """
     ax.axis("off")
     utils.figure_label(ax, subfigure_label, x=0)
 
@@ -962,6 +1208,23 @@ def _generate_main_figure(
     panel_c_plot_df: pd.DataFrame,
     panel_c_confusion_df: pd.DataFrame,
 ) -> None:
+    """Assemble and export the flow workflow, sample gates and validation panels.
+
+    Parameters
+    ----------
+    figure_output_dir : str
+        Destination directory for the rendered figures.
+    figure_name : str
+        Output filename stem.
+    panel_a_image : numpy.ndarray
+        Workflow illustration for panel A.
+    panel_b_plot_data : dict[str, Any]
+        Example gate and sample data for panel B.
+    panel_c_plot_df : pandas.DataFrame
+        Gate validation results for panel C.
+    panel_c_confusion_df : pandas.DataFrame
+        IgG decision counts for panel C.
+    """
     fig = plt.figure(
         layout="constrained",
         figsize=(cfg.FIGURE_WIDTH_FULL, cfg.FIGURE_HEIGHT_FULL * 1.20),
@@ -1028,6 +1291,21 @@ def figure_5_generation(
     **kwargs,
 ) -> None:
 
+    """Load flow results and the example assay and generate Figure 5.
+
+    Parameters
+    ----------
+    figure_output_dir : str
+        Destination directory for the rendered figures.
+    validation_results_dir : str
+        Directory containing the saved validation results.
+    sketch_dir : str
+        Directory containing the workflow illustration.
+    flow_data_dir : str
+        Root directory of flow experiment files.
+    **kwargs : dict
+        The panel_a_image_path option overrides the default workflow image.
+    """
     panel_a_image_path = kwargs.get(
         "panel_a_image_path",
         os.path.join(sketch_dir, "sketch_3A.jpg"),

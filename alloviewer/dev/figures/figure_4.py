@@ -14,9 +14,9 @@ import pickle
 from pathlib import Path
 from typing import Any
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
 import seaborn as sns
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
@@ -25,7 +25,6 @@ from matplotlib.patches import ConnectionPatch, Rectangle
 
 from . import figure_config as cfg
 from . import figure_utils as utils
-
 
 SCORE_ORDER = [1, 2, 4, 6, 8]
 COLORS = {
@@ -36,6 +35,17 @@ COLORS = {
 
 
 def _require_data_columns(frame: pd.DataFrame, columns, source: str) -> None:
+    """Check that the prepared data contain the required fields.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        Source observations with the columns used by this operation.
+    columns : iterable of str
+        Names of required columns.
+    source : str
+        Source label for diagnostic messages.
+    """
     missing = set(columns) - set(frame.columns)
     if missing:
         raise ValueError(f"{source}: missing required columns {sorted(missing)}")
@@ -50,7 +60,23 @@ def _plot_score_matrix(
     xlabel: str,
     ylabel: str,
 ) -> None:
-    """Row-normalized 5×5 score matrix."""
+    """Draw a row-normalized matrix over the five ordinal score levels.
+
+    Parameters
+    ----------
+    ax : Axes
+        Axes on which to draw or position the panel label.
+    actual : pandas.Series
+        Ordered reference scores defining the matrix rows.
+    predicted : pandas.Series
+        Corresponding comparison scores defining the columns.
+    title : str
+        Text above the plot.
+    xlabel : str
+        Horizontal axis label.
+    ylabel : str
+        Vertical axis label.
+    """
     cm = pd.crosstab(actual, predicted).reindex(
         index=SCORE_ORDER,
         columns=SCORE_ORDER,
@@ -100,12 +126,27 @@ def _stacked_bar(
     *,
     show_ylabel: bool = True,
 ) -> list[Rectangle]:
-    """Draw one stacked bar with legend below the axes.
+    """Draw a single stacked count bar and its legend.
+
+    Parameters
+    ----------
+    ax : Axes
+        Axes on which to draw or position the panel label.
+    counts : list[int]
+        Number of observations in each segment.
+    labels : list[str]
+        Legend text in segment order.
+    colors : list[str]
+        Fill colors in segment order.
+    title : str
+        Text above the plot.
+    show_ylabel : bool, optional
+        Display the vertical axis caption. Default is ``True``.
 
     Returns
     -------
     list[Rectangle]
-        The actual stacked bar segment patches, in the same order as input.
+        Rectangle artists in input order for use as connection anchors.
     """
     total = sum(counts)
     bottom = 0.0
@@ -115,7 +156,7 @@ def _stacked_bar(
     # closer to the actual bar edge.
     bar_width = 0.72
 
-    for count, label, color in zip(counts, labels, colors):
+    for count, label, color in zip(counts, labels, colors, strict=False):
         pct = 100.0 * count / total if total else 0.0
         bar = ax.bar(
             0.0,
@@ -157,7 +198,18 @@ def _stacked_bar(
 
 
 def _valid_reviews(reviewed: pd.DataFrame) -> pd.DataFrame:
-    """Keep only completed, valid reviewed disagreements."""
+    """Filter to valid corrections with supported scores.
+
+    Parameters
+    ----------
+    reviewed : pandas.DataFrame
+        Review table containing original and corrected scores.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Review rows suitable for comparing original and corrected scores.
+    """
     valid = reviewed["correction_valid"].astype("string").str.lower().eq("true")
     result = reviewed.loc[valid.fillna(False)].copy()
 
@@ -176,7 +228,20 @@ def _valid_reviews(reviewed: pd.DataFrame) -> pd.DataFrame:
 
 
 def _plot_review_transition(ax: Axes, reviewed: pd.DataFrame) -> str:
-    """Plot original vs corrected UNet scores and return summary text."""
+    """Plot original against corrected UNet scores.
+
+    Parameters
+    ----------
+    ax : Axes
+        Axes on which to draw or position the panel label.
+    reviewed : pandas.DataFrame
+        Review table containing original and corrected scores.
+
+    Returns
+    -------
+    str
+        Summary text reporting the effect of manual corrections.
+    """
     n = len(reviewed)
 
     if n:
@@ -217,7 +282,19 @@ def _connect_disagreement_to_review(
     *,
     red_segment: Rectangle,
 ) -> None:
-    """Connect the right corners of the red segment to the left matrix corners."""
+    """Link the disagreement segment to the review matrix with figure artists.
+
+    Parameters
+    ----------
+    fig : Figure
+        Matplotlib figure receiving the panel.
+    ax_bar : Axes
+        Axes holding the disagreement bar.
+    ax_matrix : Axes
+        Axes holding the correction matrix.
+    red_segment : Rectangle
+        Rectangle marking the disagreements to connect.
+    """
     if red_segment.get_height() <= 0:
         return
 
@@ -267,7 +344,25 @@ def _draw_center_row(
     scoring: pd.DataFrame,
     reviewed: pd.DataFrame,
 ) -> None:
-    """Render one full 1×4 row for C or D."""
+    """Draw one site's score matrix, agreement bars and correction matrix.
+
+    Parameters
+    ----------
+    fig : Figure
+        Matplotlib figure receiving the panel.
+    ax : Axes
+        Axes on which to draw or position the panel label.
+    gs : SubplotSpec
+        Subplot slot for this panel and its child axes.
+    site : str
+        Center name to select from the tables.
+    letter : str
+        Panel letter.
+    scoring : pandas.DataFrame
+        Per-image human and UNet scores.
+    reviewed : pandas.DataFrame
+        Review table containing original and corrected scores.
+    """
     ax.axis("off")
     utils.figure_label(ax, letter, x=-0.05)
 
@@ -353,7 +448,23 @@ def _generate_main_figure(
     figure_output_dir: str,
     figure_name: str = "Figure_4",
 ) -> None:
-    """Render complete Figure 4."""
+    """Render Figure 4 with calibration examples and both site comparisons.
+
+    Parameters
+    ----------
+    results_df : pandas.DataFrame
+        Measurements for the calibration examples.
+    plate : Any
+        Plate object supplying the example wells.
+    scoring : pandas.DataFrame
+        Per-image human and UNet scores.
+    reviewed : pandas.DataFrame
+        Review table containing original and corrected scores.
+    figure_output_dir : str
+        Destination directory for the rendered figures.
+    figure_name : str, optional
+        Output filename stem. Default is ``'Figure_4'``.
+    """
 
     def generate_subfigure_a(
         fig: Figure,
@@ -361,6 +472,19 @@ def _generate_main_figure(
         gs: SubplotSpec,
         subfigure_label: str,
     ) -> None:
+        """Plot control wells and red–green intensity scatter plots.
+
+        Parameters
+        ----------
+        fig : Figure
+            Matplotlib figure receiving the panel.
+        ax : Axes
+            Axes on which to draw or position the panel label.
+        gs : SubplotSpec
+            Subplot slot for this panel and its child axes.
+        subfigure_label : str
+            Letter displayed beside the panel.
+        """
         ax.axis("off")
         utils.figure_label(ax, subfigure_label, x=-0.1)
 
@@ -452,6 +576,19 @@ def _generate_main_figure(
         gs: SubplotSpec,
         subfigure_label: str,
     ) -> None:
+        """Plot the patient sample and its calibration views.
+
+        Parameters
+        ----------
+        fig : Figure
+            Matplotlib figure receiving the panel.
+        ax : Axes
+            Axes on which to draw or position the panel label.
+        gs : SubplotSpec
+            Subplot slot for this panel and its child axes.
+        subfigure_label : str
+            Letter displayed beside the panel.
+        """
         ax.axis("off")
         utils.figure_label(ax, subfigure_label, x=-0.1)
 
@@ -485,7 +622,7 @@ def _generate_main_figure(
             fig.add_subplot(fig_sgs[1, 1]),
         ]
 
-        for calib, ax_sc in zip(calibrators, scatter_axes):
+        for calib, ax_sc in zip(calibrators, scatter_axes, strict=False):
             df_calib = df_c4[df_c4["calibrator"] == calib]
 
             if df_calib.empty:
@@ -538,6 +675,19 @@ def _generate_main_figure(
         gs: SubplotSpec,
         subfigure_label: str,
     ) -> None:
+        """Plot agreement and review results for Frankfurt.
+
+        Parameters
+        ----------
+        fig : Figure
+            Matplotlib figure receiving the panel.
+        ax : Axes
+            Axes on which to draw or position the panel label.
+        gs : SubplotSpec
+            Subplot slot for this panel and its child axes.
+        subfigure_label : str
+            Letter displayed beside the panel.
+        """
         _draw_center_row(
             fig,
             ax,
@@ -554,6 +704,19 @@ def _generate_main_figure(
         gs: SubplotSpec,
         subfigure_label: str,
     ) -> None:
+        """Plot agreement and review results for Berlin.
+
+        Parameters
+        ----------
+        fig : Figure
+            Matplotlib figure receiving the panel.
+        ax : Axes
+            Axes on which to draw or position the panel label.
+        gs : SubplotSpec
+            Subplot slot for this panel and its child axes.
+        subfigure_label : str
+            Letter displayed beside the panel.
+        """
         _draw_center_row(
             fig,
             ax,
@@ -610,7 +773,19 @@ def figure_4_generation(
     figure_name: str = "Figure_4",
     **kwargs,
 ) -> None:
-    """Load already prepared calibration and review data and render Figure 4."""
+    """Load prepared calibration and review data and save Figure 4.
+
+    Parameters
+    ----------
+    figure_output_dir : str
+        Destination directory for the rendered figures.
+    validation_results_dir : str
+        Directory containing the saved validation results.
+    figure_name : str, optional
+        Output filename stem. Default is ``'Figure_4'``.
+    **kwargs : dict
+        Additional options accepted by the shared figure-generation interface.
+    """
     source = Path(validation_results_dir)
 
     with (source / "calibration_data.dict").open("rb") as f:
