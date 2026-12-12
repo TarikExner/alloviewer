@@ -1,8 +1,8 @@
+"""Configure the Celery broker, result backend, task queues and cleanup schedule."""
 from celery import Celery
 from celery.schedules import crontab
 
 from app.core.redis_settings import redis_settings
-
 
 celery_app = Celery(
     "alloviewer",

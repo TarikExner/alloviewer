@@ -1,8 +1,10 @@
-import torch
+"""Define default settings for microscopy image analysis."""
 from pathlib import Path
 
-from .segmenter import SegmenterConfig, InstanceSegmenterConfig
+import torch
+
 from .qc import QCMonitorConfig
+from .segmenter import InstanceSegmenterConfig, SegmenterConfig
 
 HERE = Path(__file__).resolve()
 PKG_DIR= HERE.parent.parent

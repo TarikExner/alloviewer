@@ -1,10 +1,13 @@
+"""Prepare marker features, fit clusters and assign events to populations."""
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 import numpy as np
 
+from ..fcs_file import FCSFile
+from ..panel import Panel
 from .clusterers import BaseClusterer
 from .config import (
     ClusterSamplingConfig,
@@ -13,8 +16,6 @@ from .config import (
     TransformConfig,
 )
 from .scaling import MADScaler
-from ..fcs_file import FCSFile
-from ..panel import Panel
 
 
 @dataclass
@@ -22,6 +23,28 @@ class ClusterPrediction:
     """Cluster prediction result mapped back to full event length.
 
     Parameters
+    ----------
+    idx_used : numpy.ndarray
+        Event indices used for prediction.
+    y : numpy.ndarray
+        Predicted cluster labels for ``idx_used``.
+    strength : numpy.ndarray
+        Prediction strengths or probabilities.
+    outlier_score : numpy.ndarray
+        Outlier scores for predicted events.
+    is_out : numpy.ndarray
+        Boolean mask over predicted events marking outliers.
+    is_debris : numpy.ndarray
+        Boolean mask over predicted events marking debris clusters.
+    mask_all_in_lymph : numpy.ndarray
+        Full-length mask for non-outlier, non-debris events inside the
+        lymphocyte gate.
+    mask_by_marker : dict
+        Full-length marker masks keyed by marker name.
+    mask_lymph_union : numpy.ndarray
+        Full-length union mask across marker-assigned lymphocyte events.
+
+    Attributes
     ----------
     idx_used : numpy.ndarray
         Event indices used for prediction.
@@ -51,7 +74,7 @@ class ClusterPrediction:
     is_out: np.ndarray
     is_debris: np.ndarray
     mask_all_in_lymph: np.ndarray
-    mask_by_marker: Dict[str, np.ndarray]
+    mask_by_marker: dict[str, np.ndarray]
     mask_lymph_union: np.ndarray
 
 
@@ -62,11 +85,11 @@ def fit_clustering(
     cluster_sampling_cfg: ClusterSamplingConfig,
     prediction_cfg: PredictionConfig,
     panel: Panel,
-    file_records: List[Dict[str, Any]],
-    marker_cofactors: Dict[str, float],
+    file_records: list[dict[str, Any]],
+    marker_cofactors: dict[str, float],
     clusterer: BaseClusterer,
     rng: np.random.Generator,
-) -> Tuple[MADScaler, BaseClusterer, float, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[MADScaler, BaseClusterer, float, np.ndarray, np.ndarray, np.ndarray]:
     """Fit the global clustering model.
 
     Parameters
@@ -200,8 +223,8 @@ def build_feature_blocks(
     fcs: FCSFile,
     events: np.ndarray,
     mask_in: np.ndarray,
-    marker_cofactors: Dict[str, float],
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    marker_cofactors: dict[str, float],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Build clustering feature blocks for one file.
 
     Parameters
@@ -263,7 +286,7 @@ def build_feature_blocks(
 
     X_scatter = np.column_stack([xf, xs]).astype(np.float32, copy=False)
 
-    t_cols: List[np.ndarray] = []
+    t_cols: list[np.ndarray] = []
 
     for mname, ch in (panel.markers or {}).items():
         j = int(fcs.get_channel_index(ch))
@@ -289,10 +312,10 @@ def build_training_pool(
     transform_cfg: TransformConfig,
     cluster_sampling_cfg: ClusterSamplingConfig,
     panel: Panel,
-    file_records: List[Dict[str, Any]],
-    marker_cofactors: Dict[str, float],
+    file_records: list[dict[str, Any]],
+    marker_cofactors: dict[str, float],
     rng: np.random.Generator,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Build pooled clustering training data from file records.
 
     Parameters
@@ -319,9 +342,9 @@ def build_training_pool(
     T_train : numpy.ndarray
         Pooled transformed marker feature matrix with shape ``(N, m)``.
     """
-    X_raw_parts: List[np.ndarray] = []
-    X_scatter_parts: List[np.ndarray] = []
-    T_parts: List[np.ndarray] = []
+    X_raw_parts: list[np.ndarray] = []
+    X_scatter_parts: list[np.ndarray] = []
+    T_parts: list[np.ndarray] = []
 
     k_per_file = int(cluster_sampling_cfg.subsample_per_file)
     q_tail = float(cluster_sampling_cfg.tail_boost_q)
@@ -342,7 +365,7 @@ def build_training_pool(
         else:
             base_idx = idx_lymph
 
-        extra: List[int] = []
+        extra: list[int] = []
 
         for _mname, ch in (panel.markers or {}).items():
             j = int(fcs.get_channel_index(ch))
@@ -411,12 +434,12 @@ def predict_in_mask(
     *,
     prediction_cfg: PredictionConfig,
     clusterer: BaseClusterer,
-    feature_scaler: Optional[MADScaler],
+    feature_scaler: MADScaler | None,
     outlier_thr: float,
     X_raw: np.ndarray,
     idx: np.ndarray,
-    cluster_to_type: Dict[int, str],
-    marker_names: List[str],
+    cluster_to_type: dict[int, str],
+    marker_names: list[str],
     n_events_total: int,
 ) -> ClusterPrediction:
     """Predict clusters for selected events and build full-length masks.
@@ -491,7 +514,7 @@ def predict_in_mask(
     mask_all_in_lymph = np.zeros(n_events_total, dtype=bool)
     mask_all_in_lymph[idx] = keep
 
-    mask_by_marker: Dict[str, np.ndarray] = {
+    mask_by_marker: dict[str, np.ndarray] = {
         m: np.zeros(n_events_total, dtype=bool)
         for m in marker_names
     }
@@ -536,12 +559,12 @@ def predict_file_in_mask(
     fcs: FCSFile,
     events: np.ndarray,
     mask_in: np.ndarray,
-    marker_cofactors: Dict[str, float],
+    marker_cofactors: dict[str, float],
     clusterer: BaseClusterer,
     feature_scaler: Any,
     outlier_thr: float,
-    cluster_to_type: Dict[int, str],
-    marker_names: List[str],
+    cluster_to_type: dict[int, str],
+    marker_names: list[str],
 ) -> ClusterPrediction:
     """Predict clusters for selected events in one FCS file.
 

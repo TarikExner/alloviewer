@@ -54,17 +54,17 @@ import re
 import sys
 import warnings
 import zipfile
-import pandas as pd
-from collections import Counter, defaultdict
+from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any
 
 import numpy as np
+import pandas as pd
 from scipy import ndimage as ndi
 from scipy.optimize import linear_sum_assignment
-
 
 REQUIRED_COLUMNS = {
     "image_name", "cell_id", "roi_shape", "roi_x_px", "roi_y_px",
@@ -78,16 +78,41 @@ CENTER_RADII = (4.0, 6.0, 8.0)
 
 @dataclass(frozen=True)
 class TileSource:
+    """Locate one exported TIFF either on disk or inside a ZIP file.
+
+    Attributes
+    ----------
+    filename : str
+        Exported TIFF filename.
+    path : Path
+        Path of the TIFF or containing ZIP archive.
+    zip_member : str | None, optional
+        Member path inside the ZIP, or None for an extracted TIFF. Default is
+        ``None``.
+    """
     filename: str
     path: Path
     zip_member: str | None = None
 
     @property
     def display_path(self) -> str:
+        """Format the tile location for reports.
+
+        Returns
+        -------
+        str
+            File path with a double colon and member name for an archived tile.
+        """
         return str(self.path) if self.zip_member is None else f"{self.path}::{self.zip_member}"
 
     def read_image(self) -> tuple[np.ndarray, np.ndarray]:
-        """Return raw RGB and AlloViewer-normalized float RGB images."""
+        """Load the tile in source and model input formats.
+
+        Returns
+        -------
+        tuple[numpy.ndarray, numpy.ndarray]
+            Raw RGB pixels and the scaled floating-point RGB image.
+        """
         # Lazy import: metric functions and --dry-run do not require PyTorch.
         from ...image_analysis.io.io import load_image, scale_image
 
@@ -104,7 +129,23 @@ class TileSource:
 
 
 def find_tiles(root: Path) -> dict[str, TileSource]:
-    """Index exported TIFF tiles; prefer extracted folders over ZIP copies."""
+    """Index TIFF tiles, preferring extracted files to archive members.
+
+    Parameters
+    ----------
+    root : Path
+        Top-level tile export directory.
+
+    Returns
+    -------
+    dict[str, TileSource]
+        Tile names mapped to their file or ZIP locations.
+
+    Raises
+    ------
+    NotADirectoryError
+        The tile export root is not a directory.
+    """
     if not root.is_dir():
         raise NotADirectoryError(f"Missing tile directory: {root}")
     found: dict[str, TileSource] = {}
@@ -129,7 +170,25 @@ def find_tiles(root: Path) -> dict[str, TileSource]:
 
 
 def list_annotation_groups(csv_dir: Path) -> list[tuple[Path, str, str, list[dict[str, str]]]]:
-    """One annotation group per CSV image and annotator; no mixing experts."""
+    """Group manual records by image and annotator within each CSV.
+
+    Parameters
+    ----------
+    csv_dir : Path
+        Directory holding the manual annotation CSV files.
+
+    Returns
+    -------
+    list[tuple[Path, str, str, list[dict[str, str]]]]
+        Tuples containing CSV path, tile name, annotator and the matching rows.
+
+    Raises
+    ------
+    FileNotFoundError
+        No annotation CSV was found.
+    ValueError
+        A required field is missing or a group occurs in multiple files.
+    """
     if not csv_dir.is_dir():
         raise NotADirectoryError(f"Missing annotation directory: {csv_dir}")
     groups: list[tuple[Path, str, str, list[dict[str, str]]]] = []
@@ -161,8 +220,22 @@ def list_annotation_groups(csv_dir: Path) -> list[tuple[Path, str, str, list[dic
     return groups
 
 def _sanitize_manual_annotations(df: pd.DataFrame, image_shape: tuple[int, int]) -> pd.DataFrame:
-    """Remove clearly invalid manual circles without touching the raw files.
+    """Filter invalid circle annotations in memory.
 
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        Table of manual circle positions and sizes.
+    image_shape : tuple[int, int]
+        Image height and width in pixels.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Filtered annotation table; source files are untouched.
+
+    Notes
+    -----
     Rules:
     - Remove circles that are completely outside the image.
     - Remove exact duplicate circles (same geometry), keeping the first.
@@ -193,8 +266,23 @@ def _sanitize_manual_annotations(df: pd.DataFrame, image_shape: tuple[int, int])
     return out
 
 def manual_circle_instances(rows: list[Mapping[str, str]], shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
-    """Rasterize ImageJ-style circle/oval ROIs using pixel centers.
+    """Rasterize circle annotations at pixel centers.
 
+    Parameters
+    ----------
+    rows : list[Mapping[str, str]]
+        Circle records for a single image and annotator.
+    shape : tuple[int, int]
+        Image height and width in pixels.
+
+    Returns
+    -------
+    tuple[numpy.ndarray, numpy.ndarray, dict[str, Any]]
+        Instance map, array of (y, x) centers and annotation statistics. Overlap
+        pixels favor the smaller normalized center distance.
+
+    Notes
+    -----
     Example: x=464, y=381, diameter=8 gives 52 pixels, consistent with the
     provided CSV. Overlapping circles are assigned to the nearest center so
     each pixel belongs to at most one human instance.
@@ -263,6 +351,27 @@ def manual_circle_instances(rows: list[Mapping[str, str]], shape: tuple[int, int
 
 
 def evaluation_region(gt: np.ndarray, *, mode: str, margin: int) -> np.ndarray:
+    """Select all pixels or a padded box around the manual labels.
+
+    Parameters
+    ----------
+    gt : numpy.ndarray
+        Reference mask on the tile grid.
+    mode : str
+        Use full for all pixels or bbox for the manual foreground bounds.
+    margin : int
+        Extra pixels on each side of the bounding box.
+
+    Returns
+    -------
+    numpy.ndarray
+        Boolean mask clipped to the image extent.
+
+    Raises
+    ------
+    ValueError
+        The mode or margin is invalid, or the requested box has no labeled pixels.
+    """
     if mode not in {"full", "bbox"}:
         raise ValueError("region must be full or bbox")
     if margin < 0:
@@ -282,7 +391,25 @@ def evaluation_region(gt: np.ndarray, *, mode: str, margin: int) -> np.ndarray:
 
 
 def compact_labels(labels: np.ndarray) -> np.ndarray:
-    """Remove negative IDs and map positive instance IDs to consecutive 1..N."""
+    """Renumber positive labels from one while preserving background.
+
+    Parameters
+    ----------
+    labels : numpy.ndarray
+        Two-dimensional integer instance map with background label zero.
+
+    Returns
+    -------
+    numpy.ndarray
+        Consecutive integer labels with the same shape as the input.
+
+    Raises
+    ------
+    TypeError
+        Labels do not have an integer dtype.
+    ValueError
+        The map is not two-dimensional or contains a negative label.
+    """
     arr = np.asarray(labels)
     if arr.ndim != 2:
         raise ValueError(f"Expected 2D label map, got {arr.shape}")
@@ -296,7 +423,20 @@ def compact_labels(labels: np.ndarray) -> np.ndarray:
 
 
 def _overlap(gt: np.ndarray, pred: np.ndarray):
-    """Fast intersection and union matrices for disjoint instance masks."""
+    """Tabulate pairwise overlap of disjoint instance masks.
+
+    Parameters
+    ----------
+    gt : numpy.ndarray
+        Reference mask on the tile grid.
+    pred : numpy.ndarray
+        Prediction mask on the same grid as the reference.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        IoU, intersection and union matrices, then reference and prediction sizes.
+    """
     if gt.shape != pred.shape:
         raise ValueError(f"Ground truth/prediction shape mismatch: {gt.shape} vs {pred.shape}")
     ng, npred = int(gt.max()), int(pred.max())
@@ -313,7 +453,20 @@ def _overlap(gt: np.ndarray, pred: np.ndarray):
 
 
 def _optimal_pairs(score: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """One-to-one matching: maximize number of valid pairs, then score sum."""
+    """Maximize the number of valid one-to-one pairs, then total score.
+
+    Parameters
+    ----------
+    score : numpy.ndarray
+        Pairwise match scores, with reference instances along rows.
+    valid : numpy.ndarray
+        Boolean matrix of eligible pairs.
+
+    Returns
+    -------
+    tuple[numpy.ndarray, numpy.ndarray]
+        Matched row and column indices in corresponding order.
+    """
     nr, nc = score.shape
     if nr == 0 or nc == 0:
         return np.array([], dtype=int), np.array([], dtype=int)
@@ -325,6 +478,18 @@ def _optimal_pairs(score: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, np
 
 
 def _centroids(labels: np.ndarray) -> np.ndarray:
+    """Calculate the center of each positive instance.
+
+    Parameters
+    ----------
+    labels : numpy.ndarray
+        Two-dimensional integer instance map with background label zero.
+
+    Returns
+    -------
+    numpy.ndarray
+        Array of (row, column) means with two columns, empty for an empty foreground.
+    """
     ids = np.arange(1, int(labels.max()) + 1)
     if not len(ids):
         return np.zeros((0, 2), dtype=float)
@@ -337,6 +502,22 @@ def _centroids(labels: np.ndarray) -> np.ndarray:
 
 def _prf(tp: int, fp: int, fn: int) -> tuple[float, float, float]:
     # For genuinely empty images, both empty is perfect (nothing to detect).
+    """Compute precision, recall and F1 from matched and unmatched counts.
+
+    Parameters
+    ----------
+    tp : int
+        Number of true positives.
+    fp : int
+        Number of false positives.
+    fn : int
+        Number of false negatives.
+
+    Returns
+    -------
+    tuple[float, float, float]
+        Precision, recall and F1. Three zero counts give three ones.
+    """
     if tp == fp == fn == 0:
         return 1.0, 1.0, 1.0
     p = tp / (tp + fp) if tp + fp else 0.0
@@ -346,7 +527,23 @@ def _prf(tp: int, fp: int, fn: int) -> tuple[float, float, float]:
 
 
 def _boundary_f1(gt: np.ndarray, pred: np.ndarray, tolerance: int) -> tuple[float, float, float]:
-    """Binary foreground-boundary agreement within tolerance (circle proxy)."""
+    """Compare foreground boundaries within a pixel tolerance.
+
+    Parameters
+    ----------
+    gt : numpy.ndarray
+        Reference mask on the tile grid.
+    pred : numpy.ndarray
+        Prediction mask on the same grid as the reference.
+    tolerance : int
+        Allowed distance in pixels between boundary points.
+
+    Returns
+    -------
+    tuple[float, float, float]
+        Boundary precision, recall and F1. Two empty boundaries score one; a single
+        empty boundary scores zero.
+    """
     g, p = gt > 0, pred > 0
     structure = np.ones((3, 3), dtype=bool)
     gb = g & ~ndi.binary_erosion(g, structure=structure)
@@ -372,8 +569,35 @@ def compare_instances(
     boundary_tolerance: int = 2,
     split_merge_fraction: float = 0.10,
 ) -> dict[str, Any]:
-    """Compare instance maps via pixels, object overlaps and cell centers.
+    """Compare predicted cells against manual circles within a selected region.
 
+    Parameters
+    ----------
+    manual_labels : numpy.ndarray
+        Reference instances rasterized from the circles.
+    predicted_labels : numpy.ndarray
+        Predicted instance map aligned with the reference.
+    manual_centers : numpy.ndarray
+        Manual (y, x) centers in instance order.
+    region : numpy.ndarray | None, optional
+        Boolean evaluation mask. None includes all pixels. Default is ``None``.
+    boundary_tolerance : int, optional
+        Nonnegative boundary matching distance in pixels. Default is ``2``.
+    split_merge_fraction : float, optional
+        Minimum fractional overlap for split and merge accounting. Default is ``0.1``.
+
+    Returns
+    -------
+    dict[str, Any]
+        Pixel, instance overlap, center matching, split and merge measurements.
+
+    Raises
+    ------
+    ValueError
+        Shapes, centers, region type or matching settings are inconsistent.
+
+    Notes
+    -----
     Matching is one-to-one Hungarian assignment. GT circle centers are the
     recorded ROI centers, not mask centroids (allows partially clipped ROIs).
     Instance predictions outside *region* are not scored, and any predicted
@@ -534,6 +758,20 @@ def compare_instances(
 
 
 def _predict_unet(model: Any, image_scaled: np.ndarray) -> np.ndarray:
+    """Extract instance labels from a UNet inference result.
+
+    Parameters
+    ----------
+    model : Any
+        Loaded inference engine.
+    image_scaled : numpy.ndarray
+        Scaled RGB input image.
+
+    Returns
+    -------
+    numpy.ndarray
+        Instance mask converted to a NumPy array.
+    """
     output = model(image_scaled)
     masks = output.get("instance_labels")
     if masks is None:
@@ -545,6 +783,30 @@ def _predict_unet(model: Any, image_scaled: np.ndarray) -> np.ndarray:
 
 def _predict_cellpose(model: Any, image_scaled: np.ndarray, *, major: int, diameter: float,
                       min_size: int, flow_threshold: float, cellprob_threshold: float) -> np.ndarray:
+    """Run Cellpose with the arguments supported by its major version.
+
+    Parameters
+    ----------
+    model : Any
+        Loaded inference engine.
+    image_scaled : numpy.ndarray
+        Scaled RGB input image.
+    major : int
+        Cellpose major version.
+    diameter : float
+        Cell diameter in pixels.
+    min_size : int
+        Minimum mask size in pixels.
+    flow_threshold : float
+        Maximum flow error setting for Cellpose.
+    cellprob_threshold : float
+        Cell probability threshold passed to Cellpose.
+
+    Returns
+    -------
+    numpy.ndarray
+        Instance mask for the supplied image.
+    """
     kwargs = {
         "diameter": diameter,
         "channel_axis": -1,
@@ -569,6 +831,24 @@ def _predict_cellpose(model: Any, image_scaled: np.ndarray, *, major: int, diame
 
 
 def _make_unet(unet_mode: str, model_dir: str, model_file: str | None, device: str):
+    """Load UNet inference with the selected checkpoint and device.
+
+    Parameters
+    ----------
+    unet_mode : str
+        UNet model size identifier.
+    model_dir : str
+        Directory containing the UNet weights.
+    model_file : str | None
+        Checkpoint filename. None selects the name for the requested model size.
+    device : str
+        Device for model inference, such as cpu or cuda.
+
+    Returns
+    -------
+    SegmenterUNetInference
+        Configured inference engine.
+    """
     from ...image_analysis.config import INSTANCE_CONFIG, UNET_CONFIG
     from ...image_analysis.segmenter import SegmenterUNetInference
     config = dict(UNET_CONFIG)
@@ -581,6 +861,25 @@ def _make_unet(unet_mode: str, model_dir: str, model_file: str | None, device: s
 
 
 def _make_cellpose(model_name: str | None, use_gpu: bool):
+    """Construct a version-specific Cellpose model.
+
+    Parameters
+    ----------
+    model_name : str | None
+        Requested Cellpose model, or None for the version default.
+    use_gpu : bool
+        Request GPU inference.
+
+    Returns
+    -------
+    tuple
+        Model, major version, version string and model label.
+
+    Raises
+    ------
+    RuntimeError
+        The installed Cellpose version is older than version 3.
+    """
     from cellpose import models
     version = metadata.version("cellpose")
     major = int(version.split(".")[0])
@@ -635,7 +934,21 @@ OUTPUT_FIELDS = (*BASE_FIELDS, *MANUAL_FIELDS, *METRIC_FIELDS, *IMAGE_STITCH_FIE
 
 
 def _read_tile_manifest(root: Path, manifest_path: Path | None = None) -> tuple[dict[str, dict[str, str]], dict[str, int]]:
-    """Read exporter metadata from CSV or manifests.zip, if present."""
+    """Read tile locations from a CSV or the exported manifest archive.
+
+    Parameters
+    ----------
+    root : Path
+        Top-level tile export directory.
+    manifest_path : Path | None, optional
+        Explicit tile manifest location, if supplied. Default is ``None``.
+
+    Returns
+    -------
+    tuple[dict[str, dict[str, str]], dict[str, int]]
+        Metadata by tile and tile totals by source image; two empty mappings if
+        unavailable.
+    """
     # Some exports move all TIFFs into an `images/` folder. Look next to it
     # for the original manifest, which is required for overlap-safe image Dice.
     if manifest_path is not None:
@@ -683,7 +996,22 @@ def _read_tile_manifest(root: Path, manifest_path: Path | None = None) -> tuple[
 
 def _tile_identity(name: str, tile_meta: dict[str, str],
                    totals: Mapping[str, int]) -> dict[str, Any]:
-    """Identify original microscopy image (not the 512px tile)."""
+    """Resolve the source image from metadata or the exported tile name.
+
+    Parameters
+    ----------
+    name : str
+        Exported tile filename.
+    tile_meta : dict[str, str]
+        Exporter fields for this tile, possibly empty.
+    totals : Mapping[str, int]
+        Number of exported tiles by source image.
+
+    Returns
+    -------
+    dict[str, Any]
+        Site, image identifiers, source path and tile information for grouping.
+    """
     if tile_meta:
         source_key = tile_meta["_source_image_key"]
         return dict(
@@ -708,6 +1036,18 @@ def _tile_identity(name: str, tile_meta: dict[str, str],
 
 
 def _safe_float(v: Any) -> float:
+    """Convert a field to a finite floating-point measurement.
+
+    Parameters
+    ----------
+    v : Any
+        Value to convert.
+
+    Returns
+    -------
+    float
+        Parsed value, or NaN if invalid or nonfinite.
+    """
     try:
         value = float(v)
         return value if math.isfinite(value) else math.nan
@@ -717,6 +1057,22 @@ def _safe_float(v: Any) -> float:
 
 def _weighted_mean(rows: list[dict[str, Any]], key: str,
                    weight_key: str | None = None) -> float:
+    """Average finite measurements with positive finite weights.
+
+    Parameters
+    ----------
+    rows : list[dict[str, Any]]
+        Records used for this calculation or export.
+    key : str
+        Name of the measurement field.
+    weight_key : str | None, optional
+        Weight field. None assigns equal weights. Default is ``None``.
+
+    Returns
+    -------
+    float
+        Weighted mean, or NaN if no row qualifies.
+    """
     values = []
     weights = []
     for row in rows:
@@ -729,10 +1085,36 @@ def _weighted_mean(rows: list[dict[str, Any]], key: str,
 
 
 def _pack_mask(mask: np.ndarray) -> np.ndarray:
+    """Flatten a binary mask and store eight pixels per byte.
+
+    Parameters
+    ----------
+    mask : numpy.ndarray
+        Foreground pixels to encode.
+
+    Returns
+    -------
+    numpy.ndarray
+        Packed one-dimensional byte array; retain the image shape separately.
+    """
     return np.packbits(np.asarray(mask, dtype=bool).ravel())
 
 
 def _unpack_mask(packed: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+    """Restore the original pixel grid from packed mask bytes.
+
+    Parameters
+    ----------
+    packed : numpy.ndarray
+        Flat byte array produced by packing a binary mask.
+    shape : tuple[int, int]
+        Image height and width in pixels.
+
+    Returns
+    -------
+    numpy.ndarray
+        Boolean mask without the final padding bits.
+    """
     return np.unpackbits(packed, count=shape[0] * shape[1]).reshape(shape).astype(bool)
 
 
@@ -742,7 +1124,27 @@ def _store_stitch_tile(
     metadata: Mapping[str, Any], gt: np.ndarray,
     predicted: np.ndarray, region: np.ndarray,
 ) -> None:
-    """Compress binary masks for one tile; no duplicate overlap pixels are counted."""
+    """Append compressed tile masks and placement metadata to the appropriate group.
+
+    Parameters
+    ----------
+    storage : dict[tuple[str, str, str], list[dict[str, Any]]]
+        Mutable lists keyed by source image, annotator and method.
+    source_key : str
+        Identifier shared by tiles of one image.
+    annotator : str
+        Human annotation identifier.
+    method : str
+        Prediction method label.
+    metadata : Mapping[str, Any]
+        Source dimensions and tile placement from the manifest.
+    gt : numpy.ndarray
+        Reference mask on the tile grid.
+    predicted : numpy.ndarray
+        Predicted foreground or instance labels.
+    region : numpy.ndarray
+        Boolean evaluation mask. None includes all pixels.
+    """
     try:
         h, w = gt.shape
         sh = int(metadata["source_height"])
@@ -769,8 +1171,23 @@ def _store_stitch_tile(
 def stitch_annotated_image_pixels(
     tiles: list[dict[str, Any]], *, annotations_exhaustive: bool = False,
 ) -> dict[str, Any]:
-    """Pixel agreement over the UNION of annotated image regions.
+    """Combine overlapping annotations in source-image coordinates.
 
+    Parameters
+    ----------
+    tiles : list[dict[str, Any]]
+        Compressed records for one source image, annotator and method.
+    annotations_exhaustive : bool, optional
+        Indicate whether the manual annotations cover all cells in the evaluated area.
+        Default is ``False``.
+
+    Returns
+    -------
+    dict[str, Any]
+        Pixel statistics and stitch status for the union of evaluated regions.
+
+    Notes
+    -----
     GT circles are unioned in areas shared by tiles. Predictions use the
     first tile (input tile order) for shared evaluated pixels; disagreement
     between predictions in those areas is reported. No unannotated image
@@ -856,7 +1273,24 @@ def assign_source_image_shards(
     totals: Mapping[str, int],
     num_shards: int,
 ) -> dict[str, int]:
-    """Greedy deterministic group-count balance; all tiles of an image stay together."""
+    """Balance annotation groups without separating tiles from the same source.
+
+    Parameters
+    ----------
+    groups : list[tuple[Path, str, str, list[dict[str, str]]]]
+        CSV path, image, annotator and row groups.
+    tile_metadata : Mapping[str, dict[str, str]]
+        Exporter records indexed by tile filename.
+    totals : Mapping[str, int]
+        Number of exported tiles by source image.
+    num_shards : int
+        Total number of partitions, at least one.
+
+    Returns
+    -------
+    dict[str, int]
+        Source image keys mapped to zero-based shard indices.
+    """
     if num_shards < 1:
         raise ValueError("num_shards must be >= 1")
     counts = Counter(
@@ -877,8 +1311,26 @@ def aggregate_image_rows(
     stitch_payloads: Mapping[tuple[str, str, str], list[dict[str, Any]]] | None = None,
     *, annotations_exhaustive: bool = False,
 ) -> list[dict[str, Any]]:
-    """Aggregate annotated tiles by original image, method and human annotator.
+    """Group tile results by source image, method and annotator.
 
+    Parameters
+    ----------
+    tile_rows : list[dict[str, Any]]
+        Per-tile comparison records.
+    stitch_payloads : Mapping[tuple[str, str, str], list[dict[str, Any]]] | None, optional
+        Packed mask records grouped by image, annotator and method. Default is
+        ``None``.
+    annotations_exhaustive : bool, optional
+        Indicate whether the manual annotations cover all cells in the evaluated area.
+        Default is ``False``.
+
+    Returns
+    -------
+    list[dict[str, Any]]
+        Image-level records including stitched pixel metrics when available.
+
+    Notes
+    -----
     Sum additive pixel/object confusion counts, then recompute micro-averaged
     precision/recall/F1. Nonadditive metrics are explicitly macro-averaged.
     Overlapping tiles are NOT deduplicated: do not use the resulting number of
@@ -1044,8 +1496,20 @@ def aggregate_image_rows(
 
 
 def supplementary_summary(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """One summary row per model and level; use image rows for inference.
+    """Summarize evaluation results by method and observation level.
 
+    Parameters
+    ----------
+    rows : list[dict[str, Any]]
+        Records used for this calculation or export.
+
+    Returns
+    -------
+    list[dict[str, Any]]
+        Rows with per-group scores and pooled counts.
+
+    Notes
+    -----
     Report unweighted macro mean/SD across image rows, and micro totals from
     the explicit confusion columns. A source image may have several manual
     annotators: those observations share an image and are not independent.
@@ -1113,6 +1577,17 @@ def supplementary_summary(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _write_rows(path: Path, rows: list[dict[str, Any]], append: bool) -> None:
+    """Write comparison records in the fixed output column order.
+
+    Parameters
+    ----------
+    path : Path
+        Destination CSV file.
+    rows : list[dict[str, Any]]
+        Records used for this calculation or export.
+    append : bool
+        Extend an existing file instead of starting a new one.
+    """
     if not rows:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1132,6 +1607,13 @@ def _write_rows(path: Path, rows: list[dict[str, Any]], append: bool) -> None:
 
 
 def make_parser() -> argparse.ArgumentParser:
+    """Define options for comparison, resuming and shard merging.
+
+    Returns
+    -------
+    argparse.ArgumentParser
+        Configured parser before arguments are read.
+    """
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--tiles", type=Path, default=Path("./expert_scoring_tile_exports"))
     p.add_argument("--annotations", type=Path, default=Path("./manual_segmentations/csv"))
@@ -1196,7 +1678,80 @@ def run(
     shard_index: int = 0,
     annotations_exhaustive: bool = False,
 ) -> list[dict[str, Any]]:
-    """Run comparison. Optional injected engines permit testing without checkpoints."""
+    """Compare manual circles to UNet and Cellpose and write the result tables.
+
+    Parameters
+    ----------
+    tiles : Path, optional
+        Directory containing TIFF exports and their metadata. Default is
+        ``Path('./expert_scoring_tile_exports')``.
+    annotations : Path, optional
+        Directory containing manual annotation CSV files. Default is
+        ``Path('./manual_segmentations/csv')``.
+    output : Path, optional
+        Path of the main comparison CSV. Default is
+        ``Path('./results/manual_segmentation_comparison_v2.csv')``.
+    region_mode : str, optional
+        Evaluate the full tile or the padded annotation box (bbox). Default is
+        ``'bbox'``.
+    bbox_margin : int, optional
+        Padding around the manual bounding box in pixels. Default is ``12``.
+    unet_mode : str, optional
+        UNet model size identifier. Default is ``'small'``.
+    model_dir : str, optional
+        Directory containing the UNet weights. Default is ``'./models'``.
+    model_file : str | None, optional
+        Checkpoint filename. None selects the name for the requested model size.
+        Default is ``'best_small_tiles_S512_seed187.pth'``.
+    device : str, optional
+        Device for model inference, such as cpu or cuda. Default is ``'cuda'``.
+    cellpose_model : str | None, optional
+        Cellpose model identifier or path, or None for the version-specific default.
+        Default is ``None``.
+    cellpose_diameter : float, optional
+        Expected cell diameter in pixels. Default is ``10.0``.
+    cellpose_min_size : int, optional
+        Minimum object size in pixels for Cellpose. Default is ``3``.
+    cellpose_flow_threshold : float, optional
+        Cellpose flow error threshold. Default is ``0.4``.
+    cellpose_cellprob_threshold : float, optional
+        Cellpose cell probability threshold. Default is ``0.0``.
+    boundary_tolerance : int, optional
+        Nonnegative boundary matching distance in pixels. Default is ``2``.
+    limit : int | None, optional
+        Maximum number of annotation groups to consider. Default is ``None``.
+    dry_run : bool, optional
+        Report tile matches without running inference. Default is ``False``.
+    save_masks : bool, optional
+        Save mask data for later use. Default is ``False``.
+    resume : bool, optional
+        Reuse completed groups from an existing output with a matching schema. Default
+        is ``False``.
+    fail_fast : bool, optional
+        Stop at the first processing error. Default is ``False``.
+    unet_engine : Any | None, optional
+        Optional preloaded UNet engine. Default is ``None``.
+    cellpose_engine : Any | None, optional
+        Cellpose model used for instance prediction. Default is ``None``.
+    cellpose_major : int | None, optional
+        Installed Cellpose major version used to select the calling convention.
+        Default is ``None``.
+    tile_manifest : Path | None, optional
+        Override the default tile manifest location. Default is ``None``.
+    num_shards : int, optional
+        Total number of partitions, at least one. Default is ``1``.
+    shard_index : int, optional
+        Zero-based partition to process. Default is ``0``.
+    annotations_exhaustive : bool, optional
+        Indicate whether the manual annotations cover all cells in the evaluated area.
+        Default is ``False``.
+
+    Returns
+    -------
+    list[dict[str, Any]]
+        Tile rows followed by image rows, or an empty list for a dry run or an early
+        exit.
+    """
     tiles, annotations, output = Path(tiles), Path(annotations), Path(output)
     if cellpose_diameter <= 0 or bbox_margin < 0 or boundary_tolerance < 0:
         raise ValueError("Invalid diameter, bbox margin, or boundary tolerance")
@@ -1337,7 +1892,7 @@ def run(
 
             gt, centers, manual_stats = manual_circle_instances(rows, raw.shape[:2])
             coverage = evaluation_region(gt, mode=region_mode, margin=bbox_margin)
-            for method, pred in zip(METHODS, (unet_labels, cp_labels)):
+            for method, pred in zip(METHODS, (unet_labels, cp_labels), strict=False):
                 metrics = compare_instances(
                     gt, pred, centers, region=coverage, boundary_tolerance=boundary_tolerance
                 )
@@ -1394,7 +1949,19 @@ def restore_saved_mask_payloads(
     tile_metadata: Mapping[str, dict[str, str]],
     stitch_payloads: dict[tuple[str, str, str], list[dict[str, Any]]],
 ) -> None:
-    """Restore unique image/annotator masks for image-level scoring on resume."""
+    """Rebuild the stitching groups from previously saved tile masks.
+
+    Parameters
+    ----------
+    existing_tiles : list[dict[str, Any]]
+        Previously read tile-level CSV records.
+    output : Path
+        Path of the main comparison CSV.
+    tile_metadata : Mapping[str, dict[str, str]]
+        Exporter records indexed by tile filename.
+    stitch_payloads : dict[tuple[str, str, str], list[dict[str, Any]]]
+        Packed mask records grouped by image, annotator and method.
+    """
     restored = set()
     for old in existing_tiles:
         identity_key = (old["image_name"], old["human_annotator"])
@@ -1418,7 +1985,29 @@ def restore_saved_mask_payloads(
 
 
 def merge_shard_results(pattern: str, output: Path) -> Path:
-    """Combine successful, non-overlapping shard outputs and recalculate summary."""
+    """Combine disjoint comparison CSVs and regenerate their summary.
+
+    Parameters
+    ----------
+    pattern : str
+        Glob matching shard result CSV files.
+    output : Path
+        Path of the main comparison CSV.
+
+    Returns
+    -------
+    Path
+        Path to the merged comparison CSV.
+
+    Raises
+    ------
+    FileNotFoundError
+        No input matches the pattern.
+    FileExistsError
+        The destination already exists.
+    ValueError
+        An input has the wrong schema or a repeated result key.
+    """
     import glob
     paths = [Path(x) for x in sorted(glob.glob(pattern))
              if not x.endswith("_supplementary_summary.csv")]
@@ -1454,6 +2043,19 @@ def merge_shard_results(pattern: str, output: Path) -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Parse options and run a comparison or merge existing shards.
+
+    Parameters
+    ----------
+    argv : list[str] | None, optional
+        Command-line arguments without the executable name. None uses the process
+        arguments. Default is ``None``.
+
+    Returns
+    -------
+    int
+        Zero on successful completion.
+    """
     a = make_parser().parse_args(argv)
     if a.merge_shards:
         merge_shard_results(a.merge_shards, a.output)

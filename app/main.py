@@ -1,11 +1,20 @@
+"""Create the FastAPI application and attach middleware and routers."""
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from .core.settings import settings
 from .api.router import api_router
+from .core.settings import settings
 from .thumbnails import router as thumbnails_router
 
+
 def create_app() -> FastAPI:
+    """Create the FastAPI app with CORS middleware and API routers.
+
+    Returns
+    -------
+    FastAPI
+        The FastAPI app with CORS middleware and API routers.
+    """
     app = FastAPI(title="Plate Server", version="0.1.0")
 
     app.add_middleware(

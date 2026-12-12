@@ -1,14 +1,15 @@
+"""Execute the flow analysis workflow for a backend job."""
 from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from alloviewer.flow_cytometry.pipeline import (
     run_fcxm_analysis,
 )
-
 from app.models import FCXMRunRequest
 from app.services.fcxm_cache_storage import (
     save_fcxm_plot_cache,
@@ -31,7 +32,6 @@ from app.services.job_state import (
     update_fcxm_progress,
 )
 
-
 logger = logging.getLogger(__name__)
 
 ProgressCallback = Callable[
@@ -43,6 +43,18 @@ ProgressCallback = Callable[
 def _normalize_absolute_path(
     path: str | Path,
 ) -> str:
+    """Resolve a path and normalize its case and separators for lookup.
+
+    Parameters
+    ----------
+    path : str | Path
+        Filesystem path of the file or directory processed by this helper.
+
+    Returns
+    -------
+    str
+        Normalized absolute path used for filename lookups.
+    """
     return os.path.normcase(
         os.path.normpath(
             str(Path(path).resolve())
@@ -53,6 +65,18 @@ def _normalize_absolute_path(
 def _collect_original_filenames(
     request_dict: dict[str, Any],
 ) -> list[str]:
+    """Collect nonempty FCS file paths from the submitted samples.
+
+    Parameters
+    ----------
+    request_dict : dict[str, Any]
+        FCXM request mapping with panel rows and sample file paths.
+
+    Returns
+    -------
+    list[str]
+        Nonempty FCS file paths from the submitted samples.
+    """
     filenames: list[str] = []
 
     for sample in request_dict.get(
@@ -76,9 +100,31 @@ def _resolve_request_file_paths(
     job_id: str,
     request_dict: dict[str, Any],
 ) -> dict[str, str]:
-    """
-    Resolve job-relative FCS paths to absolute paths for the analysis library.
+    """Resolve job-relative FCS paths to absolute paths for the analysis library.
 
+    Parameters
+    ----------
+    job_id : str
+        UUID string identifying the job within the configured data directory.
+    request_dict : dict[str, Any]
+        FCXM request mapping with panel rows and sample file paths.
+
+    Returns
+    -------
+    dict[str, str]
+        Lookup from absolute paths to submitted names. The request paths are also
+        updated in place.
+
+    Raises
+    ------
+    ValueError
+        Invalid FCS file path: {original_path} FCS path is not a file: {original_path} File
+        is not an FCS file: {original_path}
+    FileNotFoundError
+        FCS file was not found: {Path(original_path).name}
+
+    Notes
+    -----
     The request stored on disk remains unchanged. Only the in-memory copy is
     modified.
     """
@@ -164,6 +210,21 @@ def _public_filename(
         str,
     ],
 ) -> str | None:
+    """Map an internal path to its submitted name, falling back to a basename.
+
+    Parameters
+    ----------
+    value : Any
+        Input value to validate, convert, or format as specified by this helper.
+    absolute_to_original : dict[str, str]
+        Mapping from normalized absolute file paths to the submitted job-relative paths.
+
+    Returns
+    -------
+    str | None
+        Original relative filename or a display name derived from the path; None for
+        missing input.
+    """
     if value is None:
         return None
 
@@ -206,9 +267,30 @@ def _make_progress_callback(
         str,
     ],
 ) -> ProgressCallback:
+    """Create a callback that stores FCXM progress with public file names.
+
+    Parameters
+    ----------
+    job_id : str
+        UUID string identifying the job within the configured data directory.
+    absolute_to_original : dict[str, str]
+        Mapping from normalized absolute file paths to the submitted job-relative paths.
+
+    Returns
+    -------
+    ProgressCallback
+        A callback that stores FCXM progress with public file names.
+    """
     def progress(
         event: dict[str, Any],
     ) -> None:
+        """Normalize event filenames and merge the event into persisted FCXM progress.
+
+        Parameters
+        ----------
+        event : dict[str, Any]
+            Progress event emitted by the analysis pipeline.
+        """
         payload = dict(event)
 
         payload["current_file"] = (
@@ -263,9 +345,26 @@ def run_fcxm_job(
     *,
     job_id: str,
 ) -> None:
-    """
-    Execute an FCXM job from its persisted request.
+    """Execute an FCXM job from its persisted request.
 
+    Parameters
+    ----------
+    job_id : str
+        UUID string identifying the job within the configured data directory.
+
+    Raises
+    ------
+    FileNotFoundError
+        The FCXM request file is missing.
+    ValueError
+        The FCXM request file does not contain a JSON object. The FCXM request contains no
+        FCS files.
+    RuntimeError
+        FCXM analysis did not return a result payload. FCXM analysis did not return a plot
+        cache.
+
+    Notes
+    -----
     Only ``job_id`` crosses the Celery boundary. The request is loaded from
     ``DATA_DIR/jobs/<job_id>/request.json``.
     """

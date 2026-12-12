@@ -1,5 +1,5 @@
+"""Represent flow cytometry metadata."""
 from pathlib import Path
-from typing import Union
 
 import pandas as pd
 from pandas.io.parsers.readers import TextFileReader
@@ -8,20 +8,30 @@ from pandas.io.parsers.readers import TextFileReader
 class Metadata:
     """Metadata table for sample files and roles.
 
-    The metadata file must contain at least two columns: ``"file_name"`` and
-    ``"role"``. Valid roles are ``"NC"``, ``"PC"``, and ``"SAMPLE"``.
-
     Parameters
     ----------
     file_path : str or pathlib.Path
         Path to a delimited metadata file. The delimiter is inferred
         automatically.
+
+    Notes
+    -----
+    The metadata file must contain at least two columns: ``"file_name"`` and
+    ``"role"``. Valid roles are ``"NC"``, ``"PC"``, and ``"SAMPLE"``.
     """
 
     def __init__(
         self,
-        file_path: Union[str, Path],
+        file_path: str | Path,
     ) -> None:
+        """Store the metadata path, load its table, and validate its contents.
+
+        Parameters
+        ----------
+        file_path : str or pathlib.Path
+            Path to a delimited metadata file. The delimiter is inferred
+            automatically.
+        """
         df = self.read_file(file_path)
         self._validate_input(df)
         self.df = df
@@ -42,7 +52,7 @@ class Metadata:
 
     def read_file(
         self,
-        file_path: Union[str, Path],
+        file_path: str | Path,
     ) -> pd.DataFrame:
         """Read a metadata file into a DataFrame.
 
@@ -154,7 +164,7 @@ class Metadata:
 
     def _fetch_delimiter(
         self,
-        file: Union[str, Path],
+        file: str | Path,
     ) -> str:
         """Infer the delimiter of a metadata file.
 

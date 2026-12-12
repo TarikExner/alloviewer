@@ -1,15 +1,16 @@
+"""Estimate transformation and threshold settings for marker channels."""
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 import numpy as np
 from sklearn.mixture import GaussianMixture
 
-from .config import MarkerCofactorConfig, MarkerThresholdConfig, TransformConfig
 from ..fcs_file import FCSFile
 from ..panel import Panel
+from .config import MarkerCofactorConfig, MarkerThresholdConfig, TransformConfig
 
 
 @dataclass(frozen=True)
@@ -24,11 +25,20 @@ class MarkerCalibrationResult:
         Marker-specific thresholds in transformed space.
     marker_info : dict
         Marker-specific diagnostic information and fallback metadata.
+
+    Attributes
+    ----------
+    marker_cofactors : dict
+        Marker-specific raw-value divisors used for arcsinh transformation.
+    marker_thresholds : dict
+        Marker-specific thresholds in transformed space.
+    marker_info : dict
+        Marker-specific diagnostic information and fallback metadata.
     """
 
-    marker_cofactors: Dict[str, float]
-    marker_thresholds: Dict[str, float]
-    marker_info: Dict[str, Dict[str, Any]]
+    marker_cofactors: dict[str, float]
+    marker_thresholds: dict[str, float]
+    marker_info: dict[str, dict[str, Any]]
 
 
 def _weighted_quantile(x: np.ndarray, w: np.ndarray, q: float) -> float:
@@ -154,7 +164,7 @@ def _pool_marker_raw(
     cofactor_cfg: MarkerCofactorConfig,
     random_state: int,
     panel: Panel,
-    file_records: List[Dict[str, Any]],
+    file_records: list[dict[str, Any]],
     marker_name: str,
 ) -> np.ndarray:
     """Pool raw marker values from QC-passed events.
@@ -183,7 +193,7 @@ def _pool_marker_raw(
     max_total = int(cofactor_cfg.max_events_per_marker)
     max_per_file = int(cofactor_cfg.max_events_per_file)
 
-    parts: List[np.ndarray] = []
+    parts: list[np.ndarray] = []
     total = 0
 
     ch = (panel.markers or {}).get(marker_name)
@@ -239,7 +249,7 @@ def _calibrate_marker(
     random_state: int,
     x_raw: np.ndarray,
     cofactor_init: float,
-) -> Tuple[float, float, Dict[str, Any]]:
+) -> tuple[float, float, dict[str, Any]]:
     """Calibrate one marker cofactor and threshold.
 
     Parameters
@@ -266,7 +276,7 @@ def _calibrate_marker(
     info : dict
         Diagnostic information and fallback metadata.
     """
-    info: Dict[str, Any] = {"fallback": None, "iters": 0}
+    info: dict[str, Any] = {"fallback": None, "iters": 0}
 
     x = np.asarray(x_raw, dtype=np.float32)
     x = x[np.isfinite(x)]
@@ -401,8 +411,8 @@ def calibrate_markers(
     threshold_cfg: MarkerThresholdConfig,
     random_state: int,
     panel: Panel,
-    file_records: List[Dict[str, Any]],
-    marker_names: Optional[List[str]] = None,
+    file_records: list[dict[str, Any]],
+    marker_names: list[str] | None = None,
 ) -> MarkerCalibrationResult:
     """Calibrate marker cofactors and thresholds.
 
@@ -421,7 +431,8 @@ def calibrate_markers(
     file_records : list of dict
         Per-file records containing FCS objects, events, and QC masks.
     marker_names : list of str or None, optional
-        Marker names to calibrate. If ``None``, all panel markers are used.
+        Marker names to calibrate. If ``None``, all panel markers are used. Default is
+        ``None``.
 
     Returns
     -------
@@ -436,9 +447,9 @@ def calibrate_markers(
     )
     cof0 = float(transform_cfg.default_cofactor)
 
-    marker_cofactors: Dict[str, float] = {}
-    marker_thresholds: Dict[str, float] = {}
-    marker_info: Dict[str, Dict[str, Any]] = {}
+    marker_cofactors: dict[str, float] = {}
+    marker_thresholds: dict[str, float] = {}
+    marker_info: dict[str, dict[str, Any]] = {}
 
     for mname in marker_names:
         x = _pool_marker_raw(

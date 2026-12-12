@@ -1,3 +1,4 @@
+"""Define errors and warnings for flow cytometry data processing."""
 import warnings
 
 
@@ -11,6 +12,7 @@ class NotCompensatedError(Exception):
     """
 
     def __init__(self):
+        """Set the missing-compensation error message."""
         self.message = "File is not compensated. Please compensate first."
         super().__init__(self.message)
 
@@ -25,6 +27,13 @@ class EventsNotFoundError(Exception):
     """
 
     def __init__(self, events: str):
+        """Include the missing event source in the exception message.
+
+        Parameters
+        ----------
+        events : str
+            Name of the missing event source.
+        """
         self.message = f"Events {events} are not contained within this FCSFile."
         super().__init__(self.message)
 
@@ -45,6 +54,15 @@ class TruncationWarning(Warning):
         exceeded_channels,
         number_exceeded_cells,
     ) -> None:
+        """Build and emit a UserWarning for channels with out-of-range events.
+
+        Parameters
+        ----------
+        exceeded_channels : iterable
+            Channel names with at least one value above the PnR range.
+        number_exceeded_cells : iterable
+            Counts of out-of-range values for the corresponding channels.
+        """
         self.message = (
             "Some data points exceed the PnR value. "
             "The data points are truncated. To avoid "
@@ -55,7 +73,7 @@ class TruncationWarning(Warning):
 
         channel_count_mapping = [
             f"{ch}: {count}"
-            for ch, count in zip(exceeded_channels, number_exceeded_cells)
+            for ch, count in zip(exceeded_channels, number_exceeded_cells, strict=False)
             if count != 0
         ]
 
@@ -86,6 +104,13 @@ class InfRemovalWarning(Warning):
         self,
         message,
     ) -> None:
+        """Store and emit a UserWarning about removed infinite event values.
+
+        Parameters
+        ----------
+        message : str
+            Warning message.
+        """
         self.message = message
         warnings.warn(message, UserWarning)
 
@@ -113,6 +138,13 @@ class NaNRemovalWarning(Warning):
         self,
         message,
     ) -> None:
+        """Store and emit a UserWarning about removed NaN event values.
+
+        Parameters
+        ----------
+        message : str
+            Warning message.
+        """
         self.message = message
         warnings.warn(message, UserWarning)
 

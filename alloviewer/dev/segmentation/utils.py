@@ -1,20 +1,31 @@
-import os
+"""Crop and resize image data and construct segmentation target maps."""
 import csv
 import math
+import os
+
+import cv2
 import numpy as np
 import torch
-
 from scipy import ndimage as ndi
-from skimage import filters, measure, morphology, exposure
-from skimage.segmentation import watershed
-from skimage.segmentation import relabel_sequential
-
-from typing import Union, List, Tuple, Optional
-import cv2
+from skimage import exposure, filters, measure, morphology
+from skimage.segmentation import relabel_sequential, watershed
 
 
 def collate_no_meta(batch):
-    imgs, tgts, exs = zip(*batch)
+    """Stack image, target, and instance tensors while retaining metadata as a list.
+
+    Parameters
+    ----------
+    batch : object
+        Sequence of image, target, and extras triples to combine.
+
+    Returns
+    -------
+    tuple
+        Tuple containing ``imgs``, ``tgts``, ``{'instance_labels': inst, 'meta': metas}``,
+        in that order.
+    """
+    imgs, tgts, exs = zip(*batch, strict=False)
     imgs = torch.stack(imgs, dim=0)   # works for [3,H,W] AND for [1,3,H,W]
     tgts = torch.stack(tgts, dim=0)
     inst = torch.stack([e["instance_labels"] for e in exs], dim=0)
@@ -22,6 +33,23 @@ def collate_no_meta(batch):
     return imgs, tgts, {"instance_labels": inst, "meta": metas}
 
 def resize_map(x, side, mode="image"):
+    """Resize an image, binary mask, or label map with mode-specific interpolation.
+
+    Parameters
+    ----------
+    x : array_like or torch.Tensor
+        Input array or tensor to convert, resize, normalize, or smooth as described above.
+    side : int
+        Target square side length in pixels.
+    mode : str
+        Interpolation and output-type selector: image, binary, or label. Default is
+        ``'image'``.
+
+    Returns
+    -------
+    object
+        Resampled spatial array using the interpolation for its map type.
+    """
     H, W = x.shape[:2]
     down = (side < H) or (side < W)
     if mode == "image":
@@ -41,6 +69,20 @@ def resize_map(x, side, mode="image"):
         raise ValueError(mode)
 
 def pad_to_square(arr, pad_val=0.0):
+    """Center-pad the spatial dimensions and return the padding offset and square size.
+
+    Parameters
+    ----------
+    arr : numpy.ndarray
+        Image or label array with spatial dimensions first and optional trailing channels.
+    pad_val : float
+        Constant value used for spatial padding. Default is ``0.0``.
+
+    Returns
+    -------
+    tuple
+        Tuple containing ``out``, ``(top, left)``, ``S``, in that order.
+    """
     H, W = arr.shape[:2]
     S = max(H, W)
     dy = S - H
@@ -58,9 +100,46 @@ def pad_to_square(arr, pad_val=0.0):
     return out, (top, left), S
 
 def crop_rect(arr, y0, x0, h, w):
+    """Slice a rectangular spatial region from a two-dimensional or channel-last array.
+
+    Parameters
+    ----------
+    arr : numpy.ndarray
+        Image or label array with spatial dimensions first and optional trailing channels.
+    y0 : int
+        Top row of the crop in pixels.
+    x0 : int
+        Left column of the crop in pixels.
+    h : int
+        Crop height in pixels.
+    w : int
+        Crop width in pixels.
+
+    Returns
+    -------
+    object
+        Spatial slice with any trailing channels preserved.
+    """
     return arr[y0:y0+h, x0:x0+w, ...] if arr.ndim == 3 else arr[y0:y0+h, x0:x0+w]
 
 def estimate_well_mask(img, blur_sigma=3.0, well_is_brighter="auto"):
+    """Estimate the largest well region with smoothing, Otsu thresholding, and morphology.
+
+    Parameters
+    ----------
+    img : numpy.ndarray
+        Input image array.
+    blur_sigma : float
+        Standard deviation of the smoothing kernel in pixels. Default is ``3.0``.
+    well_is_brighter : str
+        Whether the well is brighter than its surroundings; auto chooses from thresholded
+        regions. Default is ``'auto'``.
+
+    Returns
+    -------
+    tuple
+        The largest well region with smoothing, Otsu thresholding, and morphology.
+    """
     g = img if img.ndim == 2 else (0.2989*img[...,0] + 0.5870*img[...,1] + 0.1140*img[...,2])
     g = ndi.gaussian_filter(g.astype(np.float32), blur_sigma)
     g = exposure.rescale_intensity(g, in_range='image', out_range=(0, 1))
@@ -87,6 +166,24 @@ def estimate_well_mask(img, blur_sigma=3.0, well_is_brighter="auto"):
     return (lbl == p.label), (cy, cx), r
 
 def square_crop_from_center_radius(mask_shape, center, radius, pad=8):
+    """Compute a clipped square bounding box around a center and radius.
+
+    Parameters
+    ----------
+    mask_shape : tuple of int
+        Spatial mask shape as (height, width).
+    center : tuple of float
+        Center coordinates in (row, column) order, in pixels.
+    radius : float
+        Radius of the crop, core, or center-neighborhood mask, in pixels.
+    pad : int
+        Extra padding added around the crop, in pixels. Default is ``8``.
+
+    Returns
+    -------
+    tuple
+        Tuple containing ``y0``, ``y1``, ``x0``, ``x1``, in that order.
+    """
     H, W = mask_shape
     cy, cx = center
     half = int(math.ceil(radius + pad))
@@ -111,6 +208,18 @@ def square_crop_from_center_radius(mask_shape, center, radius, pad=8):
     return y0, y1, x0, x1
 
 def compute_inner_boundary(inst_np: np.ndarray) -> np.ndarray:
+    """Mark inner instance boundaries by differences with four rolled neighbors.
+
+    Parameters
+    ----------
+    inst_np : numpy.ndarray
+        Two-dimensional integer instance map with zero background.
+
+    Returns
+    -------
+    numpy.ndarray
+        Foreground pixels adjacent to a different instance label.
+    """
     a = inst_np
     H, W = a.shape
     up    = (a != np.roll(a, -1, axis=0))
@@ -132,9 +241,31 @@ def make_soft_boundary_from_instances(
     soft_band: int = 2,
     sigma: float = 1.0,
 ) -> np.ndarray:
-    """
-    Faster version of your current per-instance soft boundary.
+    """Construct soft boundary targets from labeled instances.
 
+    Parameters
+    ----------
+    inst : numpy.ndarray
+        Integer instance-label image with background label zero.
+    ring_width : int
+        Width of the boundary ring around cell instances, in pixels. Default is ``1``.
+    soft_band : int
+        Whether to blur the boundary band into a soft target. Default is ``2``.
+    sigma : float
+        Standard deviation of the spatial Gaussian kernel, in pixels. Default is ``1.0``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Floating-point boundary strengths on the input instance grid.
+
+    Raises
+    ------
+    ValueError
+        Expected 2D instance map, got shape {inst.shape}
+
+    Notes
+    -----
     Main speed fix:
     - Uses ndi.find_objects() to get all instance bounding boxes once.
     - Avoids np.where(inst == label_id) over the full image for every label.
@@ -204,6 +335,18 @@ def make_soft_boundary_from_instances(
 
 
 def normalize01(x: np.ndarray) -> np.ndarray:
+    """Convert to float32 and divide by the maximum when it is positive.
+
+    Parameters
+    ----------
+    x : numpy.ndarray
+        Input array or tensor to convert, resize, normalize, or smooth as described above.
+
+    Returns
+    -------
+    numpy.ndarray
+        Float32 array divided by its maximum when that maximum is positive.
+    """
     x = np.asarray(x, dtype=np.float32)
     if x.size == 0:
         return x.astype(np.float32, copy=False)
@@ -216,14 +359,22 @@ def normalize01(x: np.ndarray) -> np.ndarray:
 
 
 def make_ellipse_mask(radius: int, ratio: float, angle: float):
-    """
-    Build a hard ellipse mask with approximately constant area.
+    """Build a hard ellipse mask with approximately constant area.
+
+    Parameters
+    ----------
+    radius : int
+        Radius of the crop, core, or center-neighborhood mask, in pixels.
+    ratio : float
+        Axis ratio used to construct the elliptical cell core.
+    angle : float
+        Rotation angle of the ellipse, in radians.
 
     Returns
     -------
-    mask:
+    mask
         Boolean array with shape [2*r_box+1, 2*r_box+1].
-    r_box:
+    r_box
         Integer half-size of the returned mask.
     """
     radius = max(1, int(radius))
@@ -250,9 +401,29 @@ def render_mask_derived_cell(
     halo_sigma_factor: float = 2.25,
     min_sigma: float = 0.10,
 ) -> np.ndarray:
-    """
-    Create a soft visible cell from the exact hard instance mask.
+    """Create a soft visible cell from the exact hard instance mask.
 
+    Parameters
+    ----------
+    core_mask : numpy.ndarray
+        Binary mask defining the cell's core geometry.
+    sigma : float
+        Standard deviation of the spatial Gaussian kernel, in pixels.
+    halo_weight : float
+        Relative intensity of the blurred halo surrounding the cell core. Default is
+        ``0.2``.
+    halo_sigma_factor : float
+        Multiplier applied to the cell sigma when rendering the halo. Default is ``2.25``.
+    min_sigma : float
+        Minimum Gaussian rendering width, in pixels. Default is ``0.1``.
+
+    Returns
+    -------
+    numpy.ndarray
+        A soft visible cell from the exact hard instance mask.
+
+    Notes
+    -----
     Fast path:
     - if halo_weight <= 0, compute only the core blur
     - if sigma is effectively zero, return the hard mask
@@ -305,6 +476,20 @@ def render_mask_derived_cell(
     return normalize01(render)
 
 def make_center_stem_from_centers(centers, shape):
+    """Place unit impulses at in-bounds center coordinates.
+
+    Parameters
+    ----------
+    centers : object
+        Cell-center coordinates in row-column order.
+    shape : tuple of int
+        Output array dimensions.
+
+    Returns
+    -------
+    object
+        Sparse center map with ones at accepted center locations.
+    """
     H, W = shape
     stem = np.zeros((H, W), dtype=np.float32)
     for (y, x) in centers or []:
@@ -312,7 +497,21 @@ def make_center_stem_from_centers(centers, shape):
             stem[int(y), int(x)] = 1.0
     return stem
 
-def make_center_heatmap(stem, sigma: Union[int, float] = 1.0):
+def make_center_heatmap(stem, sigma: int | float = 1.0):
+    """Blur center impulses and normalize the heatmap by its maximum.
+
+    Parameters
+    ----------
+    stem : numpy.ndarray
+        Two-dimensional impulse map of reference centers.
+    sigma : Union[int, float]
+        Standard deviation of the spatial Gaussian kernel, in pixels. Default is ``1.0``.
+
+    Returns
+    -------
+    object
+        Smoothed center map normalized to its peak when nonempty.
+    """
     heat = stem.astype(np.float32)
     if sigma and sigma > 0:
         heat = ndi.gaussian_filter(heat, float(sigma))
@@ -322,6 +521,18 @@ def make_center_heatmap(stem, sigma: Union[int, float] = 1.0):
     return heat.astype(np.float32)
 
 def make_energy_from_instances(instances):
+    """Compute a globally normalized foreground distance-transform target.
+
+    Parameters
+    ----------
+    instances : numpy.ndarray
+        Integer instance-label image with zero background.
+
+    Returns
+    -------
+    object
+        A globally normalized foreground distance-transform target.
+    """
     cell = (instances > 0)
     dist = ndi.distance_transform_edt(cell).astype(np.float32)
     if cell.any():
@@ -332,9 +543,27 @@ def make_energy_from_instances(instances):
     return dist.astype(np.float32)
 
 def crop_sim_meta_to_tile(meta, y0, x0, h, w):
-    """
-    Take simulator meta (full image) and make it consistent with a tile
+    """Take simulator meta (full image) and make it consistent with a tile
     that starts at (y0, x0) and has size (h, w).
+
+    Parameters
+    ----------
+    meta : object
+        Image or tile metadata containing source identity, scene settings, and spatial
+        transforms.
+    y0 : int
+        Top row of the crop in pixels.
+    x0 : int
+        Left column of the crop in pixels.
+    h : int
+        Crop height in pixels.
+    w : int
+        Crop width in pixels.
+
+    Returns
+    -------
+    object
+        Simulation metadata expressed in the coordinate system of the tile.
     """
     # shallow copy so we don't mutate caller's dict
     new_meta = dict(meta)
@@ -409,7 +638,20 @@ def crop_sim_meta_to_tile(meta, y0, x0, h, w):
     return new_meta
 
 def heal_watershed_gaps(mask: np.ndarray, radius: int = 1) -> np.ndarray:
-    """Return a healed *binary* foreground mask (no instance labels)."""
+    """Return a healed *binary* foreground mask (no instance labels).
+
+    Parameters
+    ----------
+    mask : numpy.ndarray
+        Spatial mask selecting the pixels used by this operation.
+    radius : int
+        Disk radius for morphological closing and dilation, in pixels. Default is ``1``.
+
+    Returns
+    -------
+    numpy.ndarray
+        A healed *binary* foreground mask (no instance labels).
+    """
     mask_bin = (mask > 0)
 
     if radius <= 0:
@@ -425,9 +667,20 @@ def heal_watershed_gaps(mask: np.ndarray, radius: int = 1) -> np.ndarray:
     return healed
 
 def seeded_watershed_from_mask(mask_healed: np.ndarray, seeds: np.ndarray) -> np.ndarray:
-    """
-    Expand seed labels into mask_healed using distance-transform watershed.
+    """Expand seed labels into mask_healed using distance-transform watershed.
     Keeps instances separate even if mask_healed is connected.
+
+    Parameters
+    ----------
+    mask_healed : numpy.ndarray
+        Binary foreground mask after healing gaps between fragments.
+    seeds : numpy.ndarray
+        Seed labels or positions used to initialize instance separation.
+
+    Returns
+    -------
+    numpy.ndarray
+        Instance labels grown from the seeds within the healed foreground.
     """
     mask_healed = mask_healed.astype(bool)
 
@@ -448,19 +701,25 @@ def load_com_labels_csv(
     folder: str,
     csv_path
 ):
-    """
-    Read rows from ONE combined CSV (ROOT/results/*.csv or a merged file)
-    with columns:
-      Folder, file_name, X, Y, mean_red, mean_green, mean_blue
+    """Read rounded center coordinates for a single image from a combined CSV.
 
-    Filters by (Folder == folder) AND (file_name == image_name).
+    Parameters
+    ----------
+    image_name : str
+        Filename or image identifier used for lookup or output naming.
+    folder : str
+        Folder path or dataset folder label associated with the image.
+    csv_path : str or os.PathLike
+        CSV with Folder, file_name, X and Y fields.
 
-    Returns:
-      centers: List[(cy, cx)]                 # (row, col)
-      means  : List[(mean_r, mean_g, mean_b)] # floats
+    Returns
+    -------
+    list or tuple
+        Rounded (row, column) centers for the selected folder and image. If the file
+        does not exist, the function instead returns a tuple of two empty lists.
     """
-    centers: List[Tuple[int, int]] = []
-    means: List[Tuple[float, float, float]] = []
+    centers: list[tuple[int, int]] = []
+    means: list[tuple[float, float, float]] = []
 
     if not os.path.exists(csv_path):
         return centers, means
@@ -469,7 +728,7 @@ def load_com_labels_csv(
     folder_key = folder.strip()
     name_key = image_name.strip()
 
-    with open(csv_path, "r", newline="") as f:
+    with open(csv_path, newline="") as f:
         reader = csv.DictReader(f)
 
         for row in reader:
@@ -490,14 +749,31 @@ def load_com_labels_csv(
     return centers
 
 def crop_external_meta_to_tile(meta_full: dict, y0: int, x0: int, h: int, w: int):
-    """
-    From a full-image external meta (with 'centers' and 'labels'),
+    """From a full-image external meta (with 'centers' and 'labels'),
     keep only entries inside the tile [y0:y0+h, x0:x0+w] and shift coords.
     Returns a NEW dict with:
       centers: [(ny, nx)] in tile coords
       labels : [int]
       n_cells: int
       frac_positive: float   # mean(label==1), mapping -1→0
+
+    Parameters
+    ----------
+    meta_full : dict
+        Metadata describing the full image before crop or tile transforms.
+    y0 : int
+        Top row of the crop in pixels.
+    x0 : int
+        Left column of the crop in pixels.
+    h : int
+        Crop height in pixels.
+    w : int
+        Crop width in pixels.
+
+    Returns
+    -------
+    object
+        Metadata restricted to the tile with coordinates relative to its origin.
     """
     new_meta = dict(meta_full)
     centers = meta_full.get("centers", [])
@@ -541,30 +817,41 @@ def apply_overexposure_halo(
     sigma: float,
     strength: float,
     wash_strength: float = 0.0,
-    cell_mask: Optional[np.ndarray] = None,
+    cell_mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    """
-    Add a local overexposure halo around bright cell signal.
-
-    The effect is driven by bright pixels, optionally restricted by the
-    simulated cell mask. Nearby halos naturally overlap because the halo
-    field is built on the whole image at once.
+    """Add a local overexposure halo around bright cell signal.
 
     Parameters
     ----------
-    img:
+    img : numpy.ndarray
         RGB HWC float32 image in [0, 1].
-    threshold:
+    threshold : float
         Only signal above this threshold contributes to the halo.
-    sigma:
+    sigma : float
         Gaussian blur sigma for the halo spread.
-    strength:
+    strength : float
         Strength of the added halo field.
-    wash_strength:
-        Optional local contrast washout around the halo.
-    cell_mask:
+    wash_strength : float
+        Optional local contrast washout around the halo. Default is ``0.0``.
+    cell_mask : Optional[numpy.ndarray]
         Optional binary/float cell mask [H, W]. If given, the halo is focused
-        on cell regions.
+        on cell regions. Default is ``None``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Image with a local halo where the overexposure conditions apply.
+
+    Raises
+    ------
+    ValueError
+        cell_mask must be 2D, got shape {mask.shape}
+
+    Notes
+    -----
+    The effect is driven by bright pixels, optionally restricted by the
+    simulated cell mask. Nearby halos naturally overlap because the halo
+    field is built on the whole image at once.
     """
     if sigma <= 0.0 or strength <= 0.0:
         return img

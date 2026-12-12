@@ -1,67 +1,66 @@
+"""Apply camera response and intensity adjustments to simulated images."""
+from typing import Any
+
 import cv2
 import numpy as np
-from typing import Any, Dict, Optional
-
-from .types import RNG
 
 from .camera_style_config import (
     CameraStyleConfig,
     CameraStyleParams,
 )
-
 from .histogram_capture import (
     apply_device_quantile_band_match,
     cache_uses_paired_image_sampling,
 )
-
+from .types import RNG
 from .utils import (
-    apply_s_curve,
-    lift_shadows,
-    compress_highlights,
-    sample_channel_values,
     apply_channel_median_match,
-    apply_read_noise,
     apply_global_blur,
     apply_photon_noise,
+    apply_read_noise,
+    apply_s_curve,
+    compress_highlights,
+    lift_shadows,
+    sample_channel_values,
 )
+
 
 def apply_camera_style(
     img: np.ndarray,
     rng: RNG,
     style_cfg: CameraStyleConfig,
-    style_registry: Dict[str, CameraStyleParams],
-    quantile_band_cache: Optional[Dict[str, Any]] = None,
-    cell_mask: Optional[np.ndarray] = None,
+    style_registry: dict[str, CameraStyleParams],
+    quantile_band_cache: dict[str, Any] | None = None,
+    cell_mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    """
-    Apply a sampled camera style, then optionally move the result toward the
+    """Apply a sampled camera style, then optionally move the result toward the
     corresponding real-device histogram distribution.
 
     Parameters
     ----------
-    img:
+    img : numpy.ndarray
         RGB HWC float image in [0, 1].
-
-    rng:
+    rng : RNG
         Random number generator.
-
-    style_cfg:
+    style_cfg : CameraStyleConfig
         Camera style sampler.
-
-    style_registry:
+    style_registry : Dict[str, CameraStyleParams]
         Mapping from style name to CameraStyleParams.
-
-    quantile_band_cache:
-        Optional histogram cache.
-
-    cell_mask:
+    quantile_band_cache : Optional[Dict[str, Any]]
+        Optional histogram cache. Default is ``None``.
+    cell_mask : Optional[numpy.ndarray]
         Optional simulated cell mask. If given, foreground/background histogram
-        matching can use the true simulated cells instead of guessing.
+        matching can use the true simulated cells instead of guessing. Default is ``None``.
 
     Returns
     -------
-    np.ndarray:
+    numpy.ndarray
         RGB float32 image in [0, 1].
+
+    Raises
+    ------
+    KeyError
+        Style '{style_name}' not found in style_registry
     """
     assert img.ndim == 3 and img.shape[2] == 3
 

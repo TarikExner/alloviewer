@@ -1,16 +1,20 @@
+"""Extract RGB measurements for segmented regions."""
+from typing import Any
+
 import numpy as np
-from typing import List, Dict, Any
 
 
 class RGBExtractor:
     """Extract mean RGB intensities for labeled instances.
 
+    Notes
+    -----
     The extractor computes per-instance mean red, green, and blue channel
     values from an RGB image and a matching integer instance map. Label ``0`` is
     treated as background and ignored.
     """
 
-    def __call__(self, img: np.ndarray, inst: np.ndarray) -> List[Dict[str, Any]]:
+    def __call__(self, img: np.ndarray, inst: np.ndarray) -> list[dict[str, Any]]:
         """Compute mean RGB values per instance.
 
         Parameters
@@ -96,7 +100,7 @@ class RGBExtractor:
         # just in case, drop label 0 if it sneaks in
         roi_ids = roi_ids[roi_ids > 0]
 
-        res: List[Dict[str, Any]] = []
+        res: list[dict[str, Any]] = []
         for rid in roi_ids:
             area = int(counts[rid])
             mean_r = float(sum_r[rid] / area)

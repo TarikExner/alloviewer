@@ -1,5 +1,7 @@
+"""Describe the channels and markers in a flow cytometry panel."""
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any
 
 
 @dataclass
@@ -18,16 +20,29 @@ class Panel:
         Channel label for IgG.
     markers : dict or None, optional
         Mapping from marker names to channel labels.
+
+    Attributes
+    ----------
+    fsc_a : str or None, optional
+        Channel label for forward scatter area. Default is ``None``.
+    fsc_h : str or None, optional
+        Channel label for forward scatter height. Default is ``None``.
+    ssc_a : str or None, optional
+        Channel label for side scatter area. Default is ``None``.
+    igg : str or None, optional
+        Channel label for IgG. Default is ``None``.
+    markers : dict or None, optional
+        Mapping from marker names to channel labels. Default is ``None``.
     """
 
-    fsc_a: Optional[str] = None
-    fsc_h: Optional[str] = None
-    ssc_a: Optional[str] = None
-    igg: Optional[str] = None
+    fsc_a: str | None = None
+    fsc_h: str | None = None
+    ssc_a: str | None = None
+    igg: str | None = None
 
-    markers: Optional[Dict[str, str]] = None
+    markers: dict[str, str] | None = None
 
-    def marker_names(self) -> List[str]:
+    def marker_names(self) -> list[str]:
         """Return marker names.
 
         Returns
@@ -38,7 +53,7 @@ class Panel:
         """
         return list((self.markers or {}).keys())
 
-    def marker_channels(self) -> List[str]:
+    def marker_channels(self) -> list[str]:
         """Return marker channel labels.
 
         Returns

@@ -33,8 +33,7 @@ import json
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
-
+from typing import Any
 
 SCORES = {1, 2, 4, 6, 8}
 CDC_EXCLUDED_FRANKFURT = "RUN_063F11D2D1DD"
@@ -49,6 +48,44 @@ HEADERS = [
 
 @dataclass(frozen=True)
 class Settings:
+    """Choose input files, split rules and flow settings for Supplementary Table S1.
+
+    Attributes
+    ----------
+    results_dir : str, optional
+        Directory containing the validation CSV files. Default is ``'./results'``.
+    h5_dir : str, optional
+        Directory containing simulated image datasets. Default is
+        ``'./image_datasets'``.
+    output_dir : str | None, optional
+        Destination for the supplementary table and audit files. Use the results
+        directory when omitted. Default is ``None``.
+    train_pct : float, optional
+        Fraction of scenes allocated to training before applying the validation cap.
+        Default is ``0.9``.
+    val_pct : float | None, optional
+        Internal validation fraction; None uses the complement of the training
+        fraction. Default is ``None``.
+    internal_val_cap : int, optional
+        Maximum number of internal validation samples. Default is ``700``.
+    training_seed : int, optional
+        Training split seed recorded for reporting. Default is ``187``.
+    training_h5 : str, optional
+        Training dataset filename. Default is ``'tiles_train.h5'``.
+    validation_h5 : str, optional
+        Validation dataset filename. Default is ``'tiles_val.h5'``.
+    comparison_h5 : str, optional
+        Ground-truth dataset used for the simulated comparison. Default is
+        ``'fullres_ground_truth.h5'``.
+    illustration_h5 : str, optional
+        Dataset used for illustration examples. Default is ``'tiles_test.h5'``.
+    flow_algorithm : str, optional
+        Algorithm name matched without regard to case. Default is ``'parc'``.
+    flow_resolution_parameter : float, optional
+        Required numeric resolution for the flow algorithm. Default is ``1.0``.
+    strict : bool, optional
+        Treat audit warnings as errors. Default is ``False``.
+    """
     results_dir: str = "./results"
     h5_dir: str = "./image_datasets"
     output_dir: str | None = None
@@ -67,6 +104,18 @@ class Settings:
 
 
 def _read_csv(path: Path) -> list[dict[str, str]]:
+    """Read CSV records using the first row as field names.
+
+    Parameters
+    ----------
+    path : Path
+        Input file to inspect.
+
+    Returns
+    -------
+    list[dict[str, str]]
+        List of string mappings, empty if the file is absent.
+    """
     if not path.is_file():
         return []
     with path.open("r", encoding="utf-8-sig", newline="") as handle:
@@ -74,10 +123,34 @@ def _read_csv(path: Path) -> list[dict[str, str]]:
 
 
 def _nonempty(value: Any) -> str:
+    """Strip surrounding whitespace from a source field.
+
+    Parameters
+    ----------
+    value : Any
+        Raw field value, possibly missing.
+
+    Returns
+    -------
+    str
+        Trimmed text, or the empty string for None.
+    """
     return "" if value is None else str(value).strip()
 
 
 def _int_score(value: Any) -> int | None:
+    """Parse an integral well score from a source field.
+
+    Parameters
+    ----------
+    value : Any
+        Raw field value, possibly missing.
+
+    Returns
+    -------
+    int | None
+        One of 1, 2, 4, 6 or 8, or None for an unrecognized score.
+    """
     try:
         x = float(value)
         n = int(x)
@@ -87,6 +160,25 @@ def _int_score(value: Any) -> int | None:
 
 
 def _h5_count(path: Path) -> int | None:
+    """Read the leading dimension of the HDF5 image dataset.
+
+    Parameters
+    ----------
+    path : Path
+        Input file to inspect.
+
+    Returns
+    -------
+    int | None
+        Number of entries in /imgs, or None for a missing file.
+
+    Raises
+    ------
+    ImportError
+        An existing input needs h5py but the package cannot be imported.
+    KeyError
+        The file lacks the imgs dataset.
+    """
     if not path.is_file():
         return None
     try:
@@ -104,12 +196,56 @@ def _record(
     experiments: int | None, images: int | None, tiles: int | None,
     note: str,
 ) -> dict[str, Any]:
+    """Arrange a dataset description in Table S1 column order.
+
+    Parameters
+    ----------
+    name : str
+        Label identifying the dataset or field.
+    role : str
+        Use of the dataset in the study.
+    center : str
+        Site or source of the material.
+    material : str
+        Type of sample or image.
+    experiments : int | None
+        Number of distinct experiments, if known.
+    images : int | None
+        Number of images, scenes or files, if known.
+    tiles : int | None
+        Number of distinct tiles, if known.
+    note : str
+        Context for interpreting the counts.
+
+    Returns
+    -------
+    dict[str, Any]
+        Header names mapped to their values, including any missing counts.
+    """
     return dict(zip(HEADERS, (name, role, center, material,
-                              experiments, images, tiles, note)))
+                              experiments, images, tiles, note), strict=False))
 
 
 def _split_counts(n: int, config: Settings) -> tuple[int, int, int]:
-    """Reimplement build_h5_loaders length logic, without reading image data."""
+    """Calculate split sizes using the loader's validation cap.
+
+    Parameters
+    ----------
+    n : int
+        Total number of available scenes.
+    config : Settings
+        Training fraction, validation fraction and cap.
+
+    Returns
+    -------
+    tuple[int, int, int]
+        Training, internal validation and unused counts, in that order.
+
+    Raises
+    ------
+    ValueError
+        The training or validation fraction is outside the open interval (0, 1).
+    """
     if not (0 < config.train_pct < 1):
         raise ValueError("train_pct must be between 0 and 1")
     val_pct = config.val_pct if config.val_pct is not None else 1 - config.train_pct
@@ -129,6 +265,25 @@ def _split_counts(n: int, config: Settings) -> tuple[int, int, int]:
 
 def _simulated_counts(rows: list[dict], id_col: str,
                       *, filter_fn=None, tile_col: str = "tile_idx") -> tuple[int | None, int | None]:
+    """Count distinct scenes and scene–tile pairs after filtering.
+
+    Parameters
+    ----------
+    rows : list[dict]
+        Source records in CSV column order.
+    id_col : str
+        Column holding the source scene identifier.
+    filter_fn : callable or None, optional
+        Optional predicate that accepts a row for counting. Default is ``None``.
+    tile_col : str, optional
+        Column holding the tile index within a scene. Default is ``'tile_idx'``.
+
+    Returns
+    -------
+    tuple[int | None, int | None]
+        Scene and tile counts. Missing counts are None; tile IDs -1 and nan do not
+        count.
+    """
     if not rows:
         return None, None
     observed = [r for r in rows if (filter_fn is None or filter_fn(r)) and _nonempty(r.get(id_col))]
@@ -141,7 +296,23 @@ def _simulated_counts(rows: list[dict], id_col: str,
 
 
 def _figure3_real_counts(path: Path) -> dict[str, dict[str, int]]:
-    """Count only real images evaluated against BOTH UNet and Cellpose-SAM."""
+    """Count real images with paired UNet and Cellpose-SAM results.
+
+    Parameters
+    ----------
+    path : Path
+        Input file to inspect.
+
+    Returns
+    -------
+    dict[str, dict[str, int]]
+        Counts grouped by center; an empty mapping for missing or empty data.
+
+    Raises
+    ------
+    ValueError
+        Required comparison columns are missing.
+    """
     data = _read_csv(path)
     if not data:
         return {}
@@ -200,6 +371,19 @@ def _figure3_real_counts(path: Path) -> dict[str, dict[str, int]]:
 
 
 def _figure4_counts(root: Path) -> tuple[dict[str, dict[str, int]], str]:
+    """Count scoring images by center, preferring the prepared Figure 4 file.
+
+    Parameters
+    ----------
+    root : Path
+        Directory containing the input CSV files.
+
+    Returns
+    -------
+    tuple[dict[str, dict[str, int]], str]
+        Image and experiment counts by site, followed by a source or missing-input
+        description.
+    """
     prepared_path = root / "figure4_all_scoring_images.csv"
     rows = _read_csv(prepared_path)
     if rows:
@@ -271,6 +455,20 @@ def _figure4_counts(root: Path) -> tuple[dict[str, dict[str, int]], str]:
 
 
 def _is_default_flow_setting(row: dict[str, str], cfg: Settings) -> bool:
+    """Match a flow result to the configured algorithm and resolution.
+
+    Parameters
+    ----------
+    row : dict[str, str]
+        Flow result containing the algorithm and parameter JSON.
+    cfg : Settings
+        Dataset paths, selection rules and count checks.
+
+    Returns
+    -------
+    bool
+        True if both the name and numeric resolution match.
+    """
     if _nonempty(row.get("algorithm")).lower() != cfg.flow_algorithm.lower():
         return False
     try:
@@ -281,6 +479,26 @@ def _is_default_flow_setting(row: dict[str, str], cfg: Settings) -> bool:
 
 
 def _figure5_counts(root: Path, cfg: Settings) -> tuple[dict[str, dict[str, int]], str]:
+    """Count distinct flow files using the edge-exclusion gate.
+
+    Parameters
+    ----------
+    root : Path
+        Directory containing the input CSV files.
+    cfg : Settings
+        Dataset paths, selection rules and count checks.
+
+    Returns
+    -------
+    tuple[dict[str, dict[str, int]], str]
+        Experiment and file counts by study group and a description of their source.
+        The images field counts files.
+
+    Raises
+    ------
+    ValueError
+        Required gate or experiment identifiers are missing.
+    """
     path = root / "flow_validation_metrics_long.csv"
     rows = _read_csv(path)
     if not rows:
@@ -308,6 +526,18 @@ def _figure5_counts(root: Path, cfg: Settings) -> tuple[dict[str, dict[str, int]
 
 
 def build_table(cfg: Settings) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Collect cohort sizes and compare them with the reported totals.
+
+    Parameters
+    ----------
+    cfg : Settings
+        Dataset paths, selection rules and count checks.
+
+    Returns
+    -------
+    tuple[list[dict[str, Any]], dict[str, Any]]
+        Table S1 records and a separate audit of sources, counts and warnings.
+    """
     results, h5_dir = Path(cfg.results_dir), Path(cfg.h5_dir)
     qa: dict[str, Any] = {"inputs": {}, "warnings": [], "caveats": [
         "Counts of distinct HDF5 files do not establish non-overlap of simulated seeds or rendered scenes.",
@@ -520,10 +750,17 @@ def build_table(cfg: Settings) -> tuple[list[dict[str, Any]], dict[str, Any]]:
 
 
 def _export_excel(rows: list[dict[str, Any]], target: Path) -> None:
-    """Export one Word-friendly worksheet with openpyxl (no artifact_tool)."""
+    """Write Table S1 as a formatted single-sheet Excel workbook.
+
+    Parameters
+    ----------
+    rows : list[dict[str, Any]]
+        Source records in CSV column order.
+    target : Path
+        Path of the output workbook.
+    """
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-    from openpyxl.utils import get_column_letter
 
     wb = Workbook()
     ws = wb.active
@@ -594,6 +831,19 @@ def _export_excel(rows: list[dict[str, Any]], target: Path) -> None:
 
 
 def run(settings: Settings = Settings()) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Write the Table S1 workbook, CSV and quality checks to disk.
+
+    Parameters
+    ----------
+    settings : Settings, optional
+        Input paths, calculation options and output settings. Default is
+        ``Settings()``.
+
+    Returns
+    -------
+    tuple[list[dict[str, Any]], dict[str, Any]]
+        Table records and the audit mapping also saved as JSON.
+    """
     rows, qa = build_table(settings)
     destination = Path(settings.output_dir or settings.results_dir)
     destination.mkdir(parents=True, exist_ok=True)
@@ -611,6 +861,7 @@ def run(settings: Settings = Settings()) -> tuple[list[dict[str, Any]], dict[str
 
 
 def main() -> None:
+    """Parse command-line options and export Supplementary Table S1."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--results-dir", default="./results")
     parser.add_argument("--h5-dir", default="./image_datasets")

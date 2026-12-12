@@ -1,26 +1,36 @@
+"""Plot training and validation loss curves."""
 import os
-import pandas as pd
+
 import numpy as np
+import pandas as pd
 from matplotlib import pyplot as plt
+from matplotlib.axes import Axes
+from matplotlib.figure import Figure
 from matplotlib.gridspec import GridSpec, GridSpecFromSubplotSpec, SubplotSpec
 from mpl_toolkits.axes_grid1.inset_locator import inset_axes
 
-from matplotlib.figure import Figure
-from matplotlib.axes import Axes
-
-from typing import Tuple, List
-
-from .figure_data_generation import get_loss_data
-
 from . import figure_config as cfg
 from . import figure_utils as utils
+from .figure_data_generation import get_loss_data
 
 
-def _dedup_legend(ax: Axes) -> Tuple[List, List]:
+def _dedup_legend(ax: Axes) -> tuple[list, list]:
+    """Return legend handles and labels with duplicate labels removed.
+
+    Parameters
+    ----------
+    ax : Axes
+        Matplotlib axis receiving the plot or formatting changes.
+
+    Returns
+    -------
+    Tuple[List, List]
+        Tuple containing ``h2``, ``l2``, in that order.
+    """
     handles, labels = ax.get_legend_handles_labels()
     seen = set()
     h2, l2 = [], []
-    for h, l in zip(handles, labels):
+    for h, l in zip(handles, labels, strict=False):
         if l not in seen:
             seen.add(l)
             h2.append(h)
@@ -36,10 +46,31 @@ def _plot_lines(
     show_legend: bool,
     inset_frac: float = 0.25,   # fraction of last epochs to zoom
     inset_size: str = "35%",    # width/height for inset
-) -> Tuple[List, List]:
-    """
-    One line per (unet_mode, seed, target). Legend grouped by unet_mode.
+) -> tuple[list, list]:
+    """One line per (unet_mode, seed, target). Legend grouped by unet_mode.
     Inset is placed in the TOP RIGHT corner.
+
+    Parameters
+    ----------
+    ax : Axes
+        Matplotlib axis receiving the plot or formatting changes.
+    data : pandas.DataFrame
+        Input data consumed by this analysis or plotting operation.
+    metric : str
+        Metric name or alias; None means no metric selected.
+    title : str
+        Text displayed as the plot or panel title.
+    show_legend : bool
+        Whether to display the plot legend.
+    inset_frac : float
+        Fraction of the panel occupied by the inset. Default is ``0.25``.
+    inset_size : str
+        Inset side length in pixels. Default is ``'35%'``.
+
+    Returns
+    -------
+    Tuple[List, List]
+        Legend handles and labels, both empty if unavailable.
     """
     if data.empty or metric not in data.columns:
         ax.set_title(f"{title} (no data)")
@@ -100,14 +131,46 @@ def _generate_main_figure(
     inset_frac: float = 0.5,
 ):
 
+    """Assemble and save the figure showing training and validation loss curves.
+
+    Parameters
+    ----------
+    figure_output_dir : str
+        Directory in which the figure files are written.
+    figure_name : str
+        Base name used for the output figure files.
+    data : pandas.DataFrame
+        Input data consumed by this analysis or plotting operation.
+    inset_frac : float
+        Fraction of the panel occupied by the inset. Default is ``0.5``.
+
+    Notes
+    -----
+    Creates Matplotlib subplots and writes the figure outputs selected in this module. Figure input data is supplied by the enclosing preparation workflow.
+    """
     def generate_subfigure_a(
         fig: Figure, ax: Axes, gs: SubplotSpec, subfigure_label
     ) -> None:
-        """
-        Subfigure A:
+        """Subfigure A:
         - 1x3 plots with shared y-axis
         - Right-side legend column (ncol=1)
         - Only the left plot shows y-label/ticks
+
+        Parameters
+        ----------
+        fig : Figure
+            Matplotlib figure containing the subplot grid.
+        ax : Axes
+            Matplotlib axis receiving the plot or formatting changes.
+        gs : SubplotSpec
+            Subplot specification defining the area available to this panel.
+        subfigure_label : str or None
+            Panel label drawn next to the subplot.
+
+        Raises
+        ------
+        ValueError
+            Expected column 'split' in the dataframe.
         """
         ax.axis("off")
         utils.figure_label(ax, subfigure_label, x=-0.4)
@@ -146,7 +209,7 @@ def _generate_main_figure(
                 y_min -= pad
                 y_max += pad
 
-        axes: List[Axes] = []
+        axes: list[Axes] = []
 
         # first axis
         ax0 = fig.add_subplot(sub[0, 0])
@@ -193,11 +256,26 @@ def _generate_main_figure(
     def generate_subfigure_b(
         fig: Figure, ax: Axes, gs: SubplotSpec, subfigure_label
     ) -> None:
-        """
-        Subfigure B:
+        """Subfigure B:
         - Grid of selected metrics for mode == "tiles"
         - Only leftmost axes per row show y-label "loss value"; others hide y labels
         - Right-side legend column (ncol=1) spanning rows
+
+        Parameters
+        ----------
+        fig : Figure
+            Matplotlib figure containing the subplot grid.
+        ax : Axes
+            Matplotlib axis receiving the plot or formatting changes.
+        gs : SubplotSpec
+            Subplot specification defining the area available to this panel.
+        subfigure_label : str or None
+            Panel label drawn next to the subplot.
+
+        Raises
+        ------
+        ValueError
+            Expected column 'split' in the dataframe.
         """
         ax.axis("off")
         utils.figure_label(ax, subfigure_label, x=-0.4)
@@ -238,9 +316,9 @@ def _generate_main_figure(
             hspace=0,
         )
 
-        legend_handles: List = []
-        legend_labels: List = []
-        axes_meta: List[Tuple[int, int, Axes]] = []
+        legend_handles: list = []
+        legend_labels: list = []
+        axes_meta: list[tuple[int, int, Axes]] = []
 
         for idx, metric in enumerate(metrics):
             r, c = divmod(idx, ncols)
@@ -316,6 +394,19 @@ def figure_S4_generation(
     validation_results_dir: str,
     **kwargs
 ):
+    """Prepare the data and generate Figure S4 showing training and validation loss curves.
+
+    Parameters
+    ----------
+    figure_output_dir : str
+        Directory in which the figure files are written.
+    model_output_dir : str
+        Directory containing trained model checkpoints and training outputs.
+    validation_results_dir : str
+        Directory containing cached validation tables and analysis results.
+    **kwargs : dict
+        Accepted by the interface but not read by this implementation.
+    """
     loss_data = get_loss_data(
         model_output_dir=model_output_dir, output_dir=validation_results_dir
     )

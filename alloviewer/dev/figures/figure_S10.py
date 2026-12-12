@@ -1,15 +1,15 @@
+"""Compare selected flow clustering settings across gates and experiments."""
 import os
+
 import pandas as pd
 import seaborn as sns
-
 from matplotlib import pyplot as plt
-from matplotlib.gridspec import GridSpec, SubplotSpec
-from matplotlib.figure import Figure
 from matplotlib.axes import Axes
+from matplotlib.figure import Figure
+from matplotlib.gridspec import GridSpec, SubplotSpec
 
-from . import figure_utils as utils
 from . import figure_config as cfg
-
+from . import figure_utils as utils
 
 GATE_DISPLAY_MAP = {
     "edge_exclusion": "Edge exclusion",
@@ -61,6 +61,18 @@ ALGO_KEY_ORDER = [
 
 
 def _select_best_settings_per_algorithm(summary_df: pd.DataFrame) -> pd.DataFrame:
+    """Rank each algorithm's settings by mean F1 over the focus gates.
+
+    Parameters
+    ----------
+    summary_df : pandas.DataFrame
+        Flow validation summary by experiment, gate and algorithm setting.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Highest-scoring setting and score for each algorithm.
+    """
     ranking_df = summary_df.loc[summary_df["gate"].isin(FOCUS_GATES)].copy()
 
     ranking_df = (
@@ -79,6 +91,18 @@ def _select_best_settings_per_algorithm(summary_df: pd.DataFrame) -> pd.DataFram
 
 
 def _prepare_figure_S9_data(summary_df: pd.DataFrame) -> pd.DataFrame:
+    """Select each algorithm's best setting and order the display labels for S10.
+
+    Parameters
+    ----------
+    summary_df : pandas.DataFrame
+        Flow validation summary by experiment, gate and algorithm setting.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Gate and algorithm records for the selected settings.
+    """
     required_cols = {
         "experiment",
         "algorithm",
@@ -133,6 +157,21 @@ def _generate_subfigure_a(
     subfigure_label: str,
     summary_df: pd.DataFrame,
 ) -> None:
+    """Show gate-by-experiment heatmaps for the selected settings.
+
+    Parameters
+    ----------
+    fig : Figure
+        Matplotlib figure receiving the panel.
+    ax : Axes
+        Axes on which to draw or position the panel label.
+    gs : SubplotSpec
+        Subplot slot for this panel and its child axes.
+    subfigure_label : str
+        Letter displayed beside the panel.
+    summary_df : pandas.DataFrame
+        Flow validation summary by experiment, gate and algorithm setting.
+    """
     ax.axis("off")
     utils.figure_label(ax, subfigure_label, x=0)
 
@@ -245,6 +284,21 @@ def _generate_subfigure_b(
     subfigure_label: str,
     plot_df: pd.DataFrame,
 ) -> None:
+    """Compare the distribution of mean F1 by algorithm for each gate.
+
+    Parameters
+    ----------
+    fig : Figure
+        Matplotlib figure receiving the panel.
+    ax : Axes
+        Axes on which to draw or position the panel label.
+    gs : SubplotSpec
+        Subplot slot for this panel and its child axes.
+    subfigure_label : str
+        Letter displayed beside the panel.
+    plot_df : pandas.DataFrame
+        Prepared records with display labels for the panel.
+    """
     ax.axis("off")
     utils.figure_label(ax, subfigure_label, x=0)
 
@@ -305,6 +359,21 @@ def _generate_subfigure_c(
     subfigure_label: str,
     plot_df: pd.DataFrame,
 ) -> None:
+    """Plot experiment-level comparisons and algorithm means for each gate.
+
+    Parameters
+    ----------
+    fig : Figure
+        Matplotlib figure receiving the panel.
+    ax : Axes
+        Axes on which to draw or position the panel label.
+    gs : SubplotSpec
+        Subplot slot for this panel and its child axes.
+    subfigure_label : str
+        Letter displayed beside the panel.
+    plot_df : pandas.DataFrame
+        Prepared records with display labels for the panel.
+    """
     ax.axis("off")
     utils.figure_label(ax, subfigure_label, x=0)
 
@@ -376,6 +445,19 @@ def _generate_main_figure(
     figure_output_dir: str = "",
     figure_name: str = "",
 ):
+    """Arrange and export the three flow score panels of Figure S10.
+
+    Parameters
+    ----------
+    summary_df : pandas.DataFrame
+        Flow validation summary by experiment, gate and algorithm setting.
+    plot_df : pandas.DataFrame
+        Prepared records with display labels for the panel.
+    figure_output_dir : str, optional
+        Destination directory for the rendered figures. Default is ``''``.
+    figure_name : str, optional
+        Output filename stem. Default is ``''``.
+    """
     fig = plt.figure(
         layout="constrained",
         figsize=(cfg.FIGURE_WIDTH_FULL, cfg.FIGURE_HEIGHT_FULL),
@@ -438,6 +520,17 @@ def figure_S10_generation(
     validation_results_dir: str,
     **kwargs,
 ):
+    """Load the flow summary and export Figure S10.
+
+    Parameters
+    ----------
+    figure_output_dir : str
+        Destination directory for the rendered figures.
+    validation_results_dir : str
+        Directory containing the saved validation results.
+    **kwargs : dict
+        Additional options accepted by the shared figure-generation interface.
+    """
     summary_path = os.path.join(validation_results_dir, "flow_validation_summary.csv")
 
     if not os.path.isfile(summary_path):

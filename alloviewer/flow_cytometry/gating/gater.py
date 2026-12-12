@@ -1,10 +1,15 @@
+"""Fit and apply the flow cytometry gating pipeline."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import asdict
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any
 
 import numpy as np
 
+from ..fcs_file import FCSFile
+from ..panel import Panel
+from ..sample import Dataset
 from ._utils import fcs_display_name, freeze_mapping
 from .clusterers import default_clusterer_factory
 from .clustering import BaseClusterer, fit_clustering, predict_file_in_mask
@@ -26,21 +31,13 @@ from .types import (
     PopulationResult,
     SampleResult,
 )
-from ..fcs_file import FCSFile
-from ..panel import Panel
-from ..sample import Dataset
 
-
-ProgressEvent = Dict[str, Any]
+ProgressEvent = dict[str, Any]
 ProgressCallback = Callable[[ProgressEvent], None]
 
 
 class Gater:
     """Fit and apply a flow-cytometry gating workflow.
-
-    The gater performs quality-control gating, lymphocyte gating, marker
-    calibration, global clustering, cluster labeling, and IgG readout
-    calculation.
 
     Parameters
     ----------
@@ -51,6 +48,11 @@ class Gater:
     clusterer_factory : callable or None, optional
         Factory that receives a ``ClustererConfig`` and returns a
         ``BaseClusterer``. If ``None``, ``default_clusterer_factory`` is used.
+
+    Raises
+    ------
+    ValueError
+        If ``panel.markers`` is empty or ``panel.igg`` is not set.
 
     Attributes
     ----------
@@ -63,20 +65,36 @@ class Gater:
     clusterer_factory : callable
         Factory used to create the clustering backend.
 
-    Raises
-    ------
-    ValueError
-        If ``panel.markers`` is empty or ``panel.igg`` is not set.
+    Notes
+    -----
+    The gater performs quality-control gating, lymphocyte gating, marker
+    calibration, global clustering, cluster labeling, and IgG readout
+    calculation.
     """
 
     def __init__(
         self,
         panel: Panel,
-        config: Optional[GatingConfig] = None,
-        clusterer_factory: Optional[
-            Callable[[ClustererConfig], BaseClusterer]
-        ] = None,
+        config: GatingConfig | None = None,
+        clusterer_factory: Callable[[ClustererConfig], BaseClusterer] | None = None,
     ) -> None:
+        """Store the panel, gating configuration, clusterer factory, and analysis cache.
+
+        Parameters
+        ----------
+        panel : Panel
+            Panel definition with scatter, IgG, and marker channels.
+        config : GatingConfig or None, optional
+            Flow-cytometry gating and clustering configuration. Default is ``None``.
+        clusterer_factory : callable or None, optional
+            Factory that receives a ``ClustererConfig`` and returns a
+            ``BaseClusterer``. If ``None``, ``default_clusterer_factory`` is used.
+
+        Raises
+        ------
+        ValueError
+            Panel.markers must not be empty. Panel.igg must be set.
+        """
         self.panel = panel
         self.config = config or GatingConfig()
         self.qc = QCGater(panel=self.panel, config=self.config.qc)
@@ -88,13 +106,13 @@ class Gater:
 
         self.clusterer_factory = clusterer_factory or default_clusterer_factory
 
-        self._cache_file_analysis: Dict[Tuple[int, Any, int], FileAnalysis] = {}
+        self._cache_file_analysis: dict[tuple[int, Any, int], FileAnalysis] = {}
         self._cfg_token = freeze_mapping(asdict(self.config))
 
     def transform_channel(
         self,
         values: np.ndarray,
-        cofactor: Optional[float] = None,
+        cofactor: float | None = None,
     ) -> np.ndarray:
         """Apply arcsinh transformation to channel values.
 
@@ -171,7 +189,7 @@ class Gater:
         events = qc.events
         n = int(events.shape[0])
 
-        notes: List[str] = list(qc.notes or [])
+        notes: list[str] = list(qc.notes or [])
 
         mask_edge = np.asarray(qc.mask_edge, dtype=bool).copy()
         mask_sing = (
@@ -199,7 +217,7 @@ class Gater:
             notes.append(f"Lymph fallback: {lr.info.get('fallback')}")
 
         marker_names = list((fitted.panel.markers or {}).keys())
-        m_by_marker: Dict[str, np.ndarray] = {
+        m_by_marker: dict[str, np.ndarray] = {
             mn: np.zeros(n, dtype=bool) for mn in marker_names
         }
         mask_lymph_clean = mask_lymph_raw.copy()
@@ -234,7 +252,7 @@ class Gater:
             notes=notes,
         )
 
-    def _get_gate_options(self) -> List[str]:
+    def _get_gate_options(self) -> list[str]:
         """Return gate labels available for the current panel.
 
         Returns
@@ -242,7 +260,7 @@ class Gater:
         list of str
             Gate labels, including core gates and marker gates.
         """
-        gate_options: List[str] = ["All Cells"]
+        gate_options: list[str] = ["All Cells"]
 
         if self.panel.fsc_a and self.panel.fsc_h:
             gate_options.append("Singlets")
@@ -257,7 +275,7 @@ class Gater:
         *,
         fa: FileAnalysis,
         fitted: FittedGater,
-    ) -> Dict[str, np.ndarray]:
+    ) -> dict[str, np.ndarray]:
         """Build gate masks for one analyzed file.
 
         Parameters
@@ -287,7 +305,7 @@ class Gater:
             mn: np.zeros(n_events, dtype=bool) for mn in marker_names
         }
 
-        out: Dict[str, np.ndarray] = {
+        out: dict[str, np.ndarray] = {
             "All Cells": mask_all,
             "Singlets": mask_sing,
             "Lymphocytes": mask_lymph,
@@ -303,12 +321,12 @@ class Gater:
 
     def _emit_progress(
         self,
-        progress_cb: Optional[ProgressCallback],
+        progress_cb: ProgressCallback | None,
         *,
         stage: str,
         sample: Any = None,
-        fcs: Optional[FCSFile] = None,
-        extra: Optional[Dict[str, Any]] = None,
+        fcs: FCSFile | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> None:
         """Emit a progress event.
 
@@ -320,16 +338,16 @@ class Gater:
         stage : str
             Processing stage name.
         sample : Any, optional
-            Sample object used to populate sample metadata.
+            Sample object used to populate sample metadata. Default is ``None``.
         fcs : FCSFile or None, optional
-            FCS file used to populate file metadata.
+            FCS file used to populate file metadata. Default is ``None``.
         extra : dict or None, optional
-            Extra event fields.
+            Extra event fields. Default is ``None``.
         """
         if progress_cb is None:
             return
 
-        event: Dict[str, Any] = {"stage": stage}
+        event: dict[str, Any] = {"stage": stage}
 
         if sample is not None:
             event["sample_name"] = getattr(sample, "name", None)
@@ -351,14 +369,14 @@ class Gater:
         self,
         *,
         cfg: GatingConfig,
-        marker_thresholds: Dict[str, float],
-        marker_cofactors: Dict[str, float],
+        marker_thresholds: dict[str, float],
+        marker_cofactors: dict[str, float],
         feature_scaler: Any,
         clusterer: BaseClusterer,
         outlier_thr: float,
-        cluster_to_type: Dict[Any, Any],
-        gate_options: List[str],
-        marker_info: Dict[str, Any],
+        cluster_to_type: dict[Any, Any],
+        gate_options: list[str],
+        marker_info: dict[str, Any],
     ) -> FittedGater:
         """Build an intermediate fitted state during fitting.
 
@@ -406,7 +424,7 @@ class Gater:
     def fit(
         self,
         dataset: Dataset,
-        progress_cb: Optional[ProgressCallback] = None,
+        progress_cb: ProgressCallback | None = None,
     ) -> FittedGater:
         """Fit the gating workflow on a dataset.
 
@@ -415,7 +433,7 @@ class Gater:
         dataset : Dataset
             Dataset containing NC, optional PC, and sample files.
         progress_cb : callable or None, optional
-            Callback receiving progress-event dictionaries.
+            Callback receiving progress-event dictionaries. Default is ``None``.
 
         Returns
         -------
@@ -426,7 +444,7 @@ class Gater:
         cfg = self.config
         rng = np.random.default_rng(int(cfg.random_state))
 
-        file_records: List[Dict[str, Any]] = []
+        file_records: list[dict[str, Any]] = []
 
         for sample in dataset.samples:
             for fcs in sample.files:
@@ -531,10 +549,10 @@ class Gater:
         gate_options = self._get_gate_options()
         has_pc = bool(dataset.get("PC"))
 
-        nc_raw_parts: Dict[str, List[np.ndarray]] = {g: [] for g in gate_options}
-        nc_t_parts: Dict[str, List[np.ndarray]] = {g: [] for g in gate_options}
-        pc_raw_parts: Dict[str, List[np.ndarray]] = {g: [] for g in gate_options}
-        pc_t_parts: Dict[str, List[np.ndarray]] = {g: [] for g in gate_options}
+        nc_raw_parts: dict[str, list[np.ndarray]] = {g: [] for g in gate_options}
+        nc_t_parts: dict[str, list[np.ndarray]] = {g: [] for g in gate_options}
+        pc_raw_parts: dict[str, list[np.ndarray]] = {g: [] for g in gate_options}
+        pc_t_parts: dict[str, list[np.ndarray]] = {g: [] for g in gate_options}
 
         temp_fitted = self._make_temporary_fitted(
             cfg=cfg,
@@ -583,8 +601,8 @@ class Gater:
                 fcs=fcs,
             )
 
-        igg_control_stats_by_gate: Dict[str, IgGControlStats] = {}
-        igg_cutoff_by_gate: Dict[str, float] = {}
+        igg_control_stats_by_gate: dict[str, IgGControlStats] = {}
+        igg_cutoff_by_gate: dict[str, float] = {}
 
         for gate in gate_options:
             nc_raw = (
@@ -644,11 +662,11 @@ class Gater:
         sample: Any,
         fcs: FCSFile,
         fitted: FittedGater,
-    ) -> Tuple[
+    ) -> tuple[
         FileResult,
-        Dict[str, List[np.ndarray]],
-        Dict[str, List[np.ndarray]],
-        List[str],
+        dict[str, list[np.ndarray]],
+        dict[str, list[np.ndarray]],
+        list[str],
     ]:
         """Apply a fitted gater to one FCS file.
 
@@ -673,19 +691,19 @@ class Gater:
             File-level notes.
         """
         fa = self.analyze_file_cached(fcs, fitted)
-        notes: List[str] = list(fa.notes or [])
+        notes: list[str] = list(fa.notes or [])
         gate_masks = self._get_gate_masks(fa=fa, fitted=fitted)
 
         gate_options = list(fitted.gate_options)
 
-        raw_parts_by_gate: Dict[str, List[np.ndarray]] = {
+        raw_parts_by_gate: dict[str, list[np.ndarray]] = {
             g: [] for g in gate_options
         }
-        t_parts_by_gate: Dict[str, List[np.ndarray]] = {
+        t_parts_by_gate: dict[str, list[np.ndarray]] = {
             g: [] for g in gate_options
         }
 
-        pops: List[PopulationResult] = []
+        pops: list[PopulationResult] = []
 
         for gate in gate_options:
             mask = gate_masks.get(gate, np.zeros(fa.events.shape[0], dtype=bool))
@@ -747,10 +765,10 @@ class Gater:
         *,
         sample: Any,
         fitted: FittedGater,
-        per_file_results: List[FileResult],
-        raw_parts_by_gate: Dict[str, List[np.ndarray]],
-        t_parts_by_gate: Dict[str, List[np.ndarray]],
-        sample_notes: List[str],
+        per_file_results: list[FileResult],
+        raw_parts_by_gate: dict[str, list[np.ndarray]],
+        t_parts_by_gate: dict[str, list[np.ndarray]],
+        sample_notes: list[str],
     ) -> SampleResult:
         """Combine per-file results into one sample-level result.
 
@@ -776,7 +794,7 @@ class Gater:
         """
         gate_options = list(fitted.gate_options)
 
-        combined: List[PopulationResult] = []
+        combined: list[PopulationResult] = []
 
         for gate in gate_options:
             raw_vals = (
@@ -841,7 +859,7 @@ class Gater:
         *,
         sample: Any,
         fitted: FittedGater,
-        progress_cb: Optional[ProgressCallback] = None,
+        progress_cb: ProgressCallback | None = None,
     ) -> SampleResult:
         """Apply a fitted gater to all files of one sample.
 
@@ -852,7 +870,7 @@ class Gater:
         fitted : FittedGater
             Fitted gater state.
         progress_cb : callable or None, optional
-            Callback receiving progress-event dictionaries.
+            Callback receiving progress-event dictionaries. Default is ``None``.
 
         Returns
         -------
@@ -861,13 +879,13 @@ class Gater:
         """
         gate_options = list(fitted.gate_options)
 
-        sample_notes: List[str] = []
-        per_file_results: List[FileResult] = []
+        sample_notes: list[str] = []
+        per_file_results: list[FileResult] = []
 
-        raw_parts_by_gate: Dict[str, List[np.ndarray]] = {
+        raw_parts_by_gate: dict[str, list[np.ndarray]] = {
             g: [] for g in gate_options
         }
-        t_parts_by_gate: Dict[str, List[np.ndarray]] = {
+        t_parts_by_gate: dict[str, list[np.ndarray]] = {
             g: [] for g in gate_options
         }
 
@@ -911,8 +929,8 @@ class Gater:
         self,
         dataset: Dataset,
         fitted: FittedGater,
-        progress_cb: Optional[ProgressCallback] = None,
-    ) -> List[SampleResult]:
+        progress_cb: ProgressCallback | None = None,
+    ) -> list[SampleResult]:
         """Apply a fitted gater to a dataset.
 
         Parameters
@@ -922,14 +940,14 @@ class Gater:
         fitted : FittedGater
             Fitted gater state returned by :meth:`fit`.
         progress_cb : callable or None, optional
-            Callback receiving progress-event dictionaries.
+            Callback receiving progress-event dictionaries. Default is ``None``.
 
         Returns
         -------
         list of SampleResult
             One result per sample, preserving dataset order.
         """
-        out: List[SampleResult] = []
+        out: list[SampleResult] = []
 
         for sample in dataset.samples:
             result = self.apply_sample(

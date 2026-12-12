@@ -1,10 +1,29 @@
-from pathlib import Path
+"""Resolve application paths relative to the configured data directory."""
 import posixpath
+from pathlib import Path
+
 from fastapi import HTTPException
 
+
 def resolve_under_base_dir(base_dir: Path, rel_or_abs: str) -> Path:
-    """
-    Resolve a user-provided path safely under base_dir.
+    """Resolve a user-provided path safely under base_dir.
+
+    Parameters
+    ----------
+    base_dir : Path
+        Directory under which the result is resolved.
+    rel_or_abs : str
+        Submitted path; absolute or parent-prefixed paths are reduced to their basename.
+
+    Returns
+    -------
+    Path
+        Resolved path within the configured data directory.
+
+    Raises
+    ------
+    HTTPException
+        HTTP 400 if the resolved path leaves the configured data directory.
     """
     base_dir = base_dir.resolve()
     raw = (rel_or_abs or "").replace("\\", "/").strip()

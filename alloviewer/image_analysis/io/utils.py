@@ -1,3 +1,4 @@
+"""Check image sources, channel layouts and loading reports."""
 from __future__ import annotations
 
 import math
@@ -5,10 +6,9 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO, Dict, Optional, Tuple, Union
+from typing import BinaryIO, Union
 
 import numpy as np
-
 
 DATA_ROOT = Path(os.environ.get("DATA_DIR", "/tmp/lcteller")).resolve()
 
@@ -52,17 +52,40 @@ class LoadReport:
         Whether the data appears left-shifted in uint16 storage.
     warnings : list of str, optional
         Non-fatal loading or scaling warnings.
+
+    Attributes
+    ----------
+    path : str
+        Source path or placeholder for in-memory sources.
+    shape : tuple of int
+        Image shape after the current processing step.
+    dtype : str
+        Image dtype after the current processing step.
+    mode : str or None, optional
+        Optional image mode, if provided by a backend. Default is ``None``.
+    pages : int or None, optional
+        Number of pages in the image file, when known. Default is ``None``.
+    used_backend : str, optional
+        Backend used for loading. The default is ``"opencv"``.
+    bit_depth : int or None, optional
+        Inferred bit depth. Default is ``None``.
+    white_level : int or None, optional
+        Maximum expected white value for the inferred bit depth. Default is ``None``.
+    shifted : bool or None, optional
+        Whether the data appears left-shifted in uint16 storage. Default is ``None``.
+    warnings : list of str, optional
+        Non-fatal loading or scaling warnings. Default is ``field(default_factory=list)``.
     """
 
     path: str
-    shape: Tuple[int, ...]
+    shape: tuple[int, ...]
     dtype: str
-    mode: Optional[str] = None
-    pages: Optional[int] = None
+    mode: str | None = None
+    pages: int | None = None
     used_backend: str = "opencv"
-    bit_depth: Optional[int] = None
-    white_level: Optional[int] = None
-    shifted: Optional[bool] = None
+    bit_depth: int | None = None
+    white_level: int | None = None
+    shifted: bool | None = None
     warnings: list[str] = field(default_factory=list)
 
 
@@ -90,22 +113,43 @@ class ChannelCombineReport:
         Whether all non-zero uint16 channels appear left-shifted.
     warnings : list of str, optional
         Non-fatal channel-combination warnings.
+
+    Attributes
+    ----------
+    group_key : str
+        Name of the matched image group.
+    output_path : str
+        Suggested or written output path.
+    input_paths : dict
+        Mapping from channel name to source path or source name.
+    shape : tuple of int
+        Shape of the combined RGB image.
+    dtype : str
+        Dtype of the combined RGB image.
+    bit_depth : int or None
+        Inferred shared bit depth for the input channels.
+    white_level : int or None
+        Shared white level for the inferred bit depth.
+    shifted : bool or None
+        Whether all non-zero uint16 channels appear left-shifted.
+    warnings : list of str, optional
+        Non-fatal channel-combination warnings. Default is ``field(default_factory=list)``.
     """
 
     group_key: str
     output_path: str
-    input_paths: Dict[str, str]
-    shape: Tuple[int, int, int]
+    input_paths: dict[str, str]
+    shape: tuple[int, int, int]
     dtype: str
-    bit_depth: Optional[int]
-    white_level: Optional[int]
-    shifted: Optional[bool]
+    bit_depth: int | None
+    white_level: int | None
+    shifted: bool | None
     warnings: list[str] = field(default_factory=list)
 
 
 def resolve_to_data_root(
-    p: Union[str, Path],
-    base_dir: Optional[Path] = None,
+    p: str | Path,
+    base_dir: Path | None = None,
 ) -> Path:
     """Resolve a path against a base directory or the configured data root.
 
@@ -115,7 +159,7 @@ def resolve_to_data_root(
         Input path. Backslashes are normalized before resolution.
     base_dir : pathlib.Path or None, optional
         Base directory used for relative paths. If omitted, ``DATA_ROOT`` is
-        used.
+        used. Default is ``None``.
 
     Returns
     -------
@@ -189,7 +233,7 @@ def ensure_rgb_anydepth(arr: np.ndarray, report: LoadReport) -> np.ndarray:
     return np.concatenate([arr] + pads, axis=-1)
 
 
-def as_single_channel_raw(arr: np.ndarray, name: Union[str, Path]) -> np.ndarray:
+def as_single_channel_raw(arr: np.ndarray, name: str | Path) -> np.ndarray:
     """Return one raw monochrome channel from loaded image data.
 
     Parameters
@@ -240,7 +284,7 @@ def detect_bitdepth_u16(
     p: float = 99.9,
     use_percentile: bool = True,
     sample_stride: int = 16,
-) -> Tuple[int, int, bool]:
+) -> tuple[int, int, bool]:
     """Infer nominal bit depth for a uint16 image.
 
     Parameters
@@ -252,7 +296,7 @@ def detect_bitdepth_u16(
         ``True``. The default is ``99.9``.
     use_percentile : bool, optional
         If ``True``, estimate bit depth from a percentile of the full array.
-        If ``False``, use a strided sample and maximum-value checks.
+        If ``False``, use a strided sample and maximum-value checks. Default is ``True``.
     sample_stride : int, optional
         Stride used when ``use_percentile`` is ``False``. The default is ``16``.
 
@@ -322,8 +366,8 @@ def detect_bitdepth_u16(
 
 
 def infer_group_bit_depth(
-    channels: Dict[str, np.ndarray],
-) -> Tuple[Optional[int], Optional[int], Optional[bool], list[str]]:
+    channels: dict[str, np.ndarray],
+) -> tuple[int | None, int | None, bool | None, list[str]]:
     """Infer a shared bit depth for RGB channel arrays.
 
     Parameters
@@ -415,7 +459,7 @@ def infer_group_bit_depth(
     return None, None, None, warnings
 
 
-def common_output_dtype(channels: Dict[str, np.ndarray]) -> np.dtype:
+def common_output_dtype(channels: dict[str, np.ndarray]) -> np.dtype:
     """Choose an output dtype for combined channel data.
 
     Parameters
@@ -446,7 +490,7 @@ def common_output_dtype(channels: Dict[str, np.ndarray]) -> np.dtype:
 
 def detect_channel_from_name(
     filename: str,
-) -> Tuple[Optional[str], Optional[str], list[str]]:
+) -> tuple[str | None, str | None, list[str]]:
     """Detect a standalone RGB channel token from a filename.
 
     Parameters

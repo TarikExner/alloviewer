@@ -1,29 +1,38 @@
-import os
+"""Illustrate instance segmentation steps and compare center detection scores."""
 import copy
-from typing import Any, Optional, Literal
-from pathlib import Path
 import csv
+import os
 from itertools import chain
+from pathlib import Path
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
 import seaborn as sns
-
-from scipy import ndimage as ndi
-from skimage import measure, morphology
-
 from matplotlib import pyplot as plt
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 from matplotlib.gridspec import GridSpec, SubplotSpec
 from matplotlib.patches import Rectangle
 from mpl_toolkits.axes_grid1.inset_locator import inset_axes
+from scipy import ndimage as ndi
+from skimage import measure, morphology
 
-from alloviewer.image_analysis.config import UNET_CONFIG, INSTANCE_CONFIG
+from alloviewer.dev.figures import figure_config as cfg
+from alloviewer.dev.figures import figure_utils as utils
+from alloviewer.dev.figures.figure_data_generation import (
+    crop_square,
+    generate_unet_comparison,
+    prepare_image,
+)
+from alloviewer.dev.figures.figure_data_generation import (
+    load_or_create_figure_1_image_cache as load_or_create_multimodal_image_cache,
+)
+from alloviewer.image_analysis.config import INSTANCE_CONFIG, UNET_CONFIG
 from alloviewer.image_analysis.segmenter import (
-    SegmenterUNet,
     InstanceSegmenter,
     InstanceSegmenterConfig,
+    SegmenterUNet,
 )
 from alloviewer.image_analysis.utils import (
     as_contiguous_f32,
@@ -31,18 +40,6 @@ from alloviewer.image_analysis.utils import (
     make_markers,
     smooth01,
 )
-
-from alloviewer.dev.figures import figure_config as cfg
-from alloviewer.dev.figures import figure_utils as utils
-
-from alloviewer.dev.figures.figure_data_generation import (
-    get_validation_data,
-    generate_unet_comparison,
-    load_or_create_figure_1_image_cache as load_or_create_multimodal_image_cache,
-    crop_square,
-    prepare_image,
-)
-
 
 SCATTER_KWARGS = {
     "s": 4,
@@ -93,7 +90,35 @@ def _add_scale_bar_to_image(
     margin_px: int = PANEL_A_SCALE_BAR_MARGIN_PX,
     thickness_px: int = PANEL_A_SCALE_BAR_THICKNESS_PX,
 ) -> np.ndarray:
-    """Return a copy of `image` with a white bottom-right scale bar."""
+    """Return a copy of `image` with a white bottom-right scale bar.
+
+    Parameters
+    ----------
+    image : numpy.ndarray
+        Input image array; channel order and normalization follow the calling pipeline.
+    length_um : float
+        Physical length represented by the scale bar, in micrometers. Default is
+        ``PANEL_A_SCALE_BAR_UM``.
+    pixel_size_um : float
+        Physical pixel size, in micrometers per pixel. Default is
+        ``PANEL_A_MICROSCOPY_PIXEL_SIZE_UM``.
+    margin_px : int
+        Inset margin from the image boundary, in pixels. Default is
+        ``PANEL_A_SCALE_BAR_MARGIN_PX``.
+    thickness_px : int
+        Scale-bar thickness, in pixels. Default is ``PANEL_A_SCALE_BAR_THICKNESS_PX``.
+
+    Returns
+    -------
+    numpy.ndarray
+        A copy of `image` with a white bottom-right scale bar.
+
+    Raises
+    ------
+    ValueError
+        Expected 2D or HWC image, got shape {out.shape}. Scale bar is too wide for image
+        width {w}: length_px={length_px}, margin_px={margin_px}.
+    """
     out = np.asarray(image).copy()
 
     if out.ndim not in (2, 3):
@@ -126,6 +151,18 @@ def _add_scale_bar_to_image(
 
 
 def _as_instance_cfg(cfg_inst: Any) -> Any:
+    """Convert a configuration dictionary into InstanceSegmenterConfig when needed.
+
+    Parameters
+    ----------
+    cfg_inst : Any
+        Instance-segmentation configuration, as a mapping or configuration object.
+
+    Returns
+    -------
+    Any
+        Instance segmentation settings ready for the post-processor.
+    """
     if isinstance(cfg_inst, InstanceSegmenterConfig):
         return cfg_inst
 
@@ -136,6 +173,25 @@ def _as_instance_cfg(cfg_inst: Any) -> Any:
 
 
 def _as_2d_prob(x: np.ndarray, name: str) -> np.ndarray:
+    """Require a float32 probability map with shape (H, W) or (1, H, W).
+
+    Parameters
+    ----------
+    x : numpy.ndarray
+        Input array or tensor to convert, resize, normalize, or smooth as described above.
+    name : str
+        Name identifying the item being processed.
+
+    Returns
+    -------
+    numpy.ndarray
+        Two-dimensional float32 probability map.
+
+    Raises
+    ------
+    ValueError
+        Expected {name} as [H,W], got shape {x.shape}.
+    """
     x = as_contiguous_f32(np.asarray(x))
 
     if x.ndim == 2:
@@ -148,6 +204,19 @@ def _as_2d_prob(x: np.ndarray, name: str) -> np.ndarray:
 
 
 def _make_seg_out_from_probs(probs: dict[str, np.ndarray]) -> dict[str, Any]:
+    """Wrap four probability heads in the segmentation output structure.
+
+    Parameters
+    ----------
+    probs : dict[str, numpy.ndarray]
+        Predicted maps keyed by cell, boundary, center, and energy head names.
+
+    Returns
+    -------
+    dict[str, Any]
+        Result mapping with keys ``probs``, ``cell_mask``, ``boundary``,
+        ``instance_labels``, ``meta``.
+    """
     return {
         "probs": {
             "cell": _as_2d_prob(probs["cell"], "cell"),
@@ -166,6 +235,21 @@ def compute_instance_steps(
     seg_out: dict[str, Any],
     cfg_inst: Any,
 ) -> dict[str, np.ndarray]:
+    """Compute intermediate masks, distance maps, markers, and final instance labels.
+
+    Parameters
+    ----------
+    seg_out : dict[str, Any]
+        Prepared segmentation output containing masks or probability maps.
+    cfg_inst : Any
+        Instance-segmentation configuration, as a mapping or configuration object.
+
+    Returns
+    -------
+    dict[str, numpy.ndarray]
+        Result mapping with keys ``p_cell``, ``p_bound``, ``p_center``, ``p_energy``,
+        ``mask``, ``dist``, ``dist_s``, ``elevation``, ``markers``, ``instances``.
+    """
     cfg_inst = _as_instance_cfg(cfg_inst)
 
     p_cell = _as_2d_prob(seg_out["probs"]["cell"], "cell")
@@ -269,6 +353,22 @@ def random_instance_colors(
     background_label: int = 0,
     seed: int = 0,
 ) -> np.ndarray:
+    """Map each non-background instance label to a reproducible random RGB color.
+
+    Parameters
+    ----------
+    instances : numpy.ndarray
+        Integer instance-label image with zero background.
+    background_label : int
+        Instance label reserved for the background. Default is ``0``.
+    seed : int
+        Random seed for reproducible sampling. Default is ``0``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Color image with one reproducible color per foreground instance.
+    """
     rng = np.random.default_rng(seed)
 
     instances = np.asarray(instances)
@@ -293,6 +393,28 @@ def show_panel(
     vmin: float | None = None,
     vmax: float | None = None,
 ):
+    """Display an image without ticks and optionally set its panel title.
+
+    Parameters
+    ----------
+    ax : Axes
+        Matplotlib axis receiving the plot or formatting changes.
+    img : numpy.ndarray
+        Input image array.
+    title : str | None
+        Text displayed as the plot or panel title. Default is ``None``.
+    cmap : str
+        Matplotlib colormap used for scalar image values. Default is ``'gray'``.
+    vmin : float | None
+        Lower display intensity bound; None lets Matplotlib choose. Default is ``None``.
+    vmax : float | None
+        Upper display intensity bound; None lets Matplotlib choose. Default is ``None``.
+
+    Returns
+    -------
+    object
+        Matplotlib image artist created on the supplied axes.
+    """
     im = ax.imshow(
         img,
         cmap=cmap,
@@ -315,6 +437,29 @@ def _crop_array(
     sx: int,
     size: int,
 ) -> np.ndarray | None:
+    """Crop a two-dimensional or channel-last array, preserving None.
+
+    Parameters
+    ----------
+    a : numpy.ndarray | None
+        Image or label array to crop, or None to preserve an absent input.
+    sy : int
+        Starting vertical pixel coordinate.
+    sx : int
+        Starting horizontal pixel coordinate.
+    size : int
+        Side length of the square crop, in pixels.
+
+    Returns
+    -------
+    numpy.ndarray | None
+        Spatial crop retaining the channel axis, or None for a missing image.
+
+    Raises
+    ------
+    ValueError
+        Cannot crop array with shape {a.shape}.
+    """
     if a is None:
         return None
 
@@ -330,6 +475,23 @@ def _crop_array(
 
 
 def _prepare_image_for_display(img: np.ndarray) -> np.ndarray:
+    """Validate display dimensions and scale images with maxima above one.
+
+    Parameters
+    ----------
+    img : numpy.ndarray
+        Input image array.
+
+    Returns
+    -------
+    numpy.ndarray
+        Image with the expected display dimensions and intensity scale.
+
+    Raises
+    ------
+    ValueError
+        Expected image [H,W] or [H,W,C], got shape {img.shape}.
+    """
     img = np.asarray(img, dtype=np.float32)
 
     if img.ndim == 2:
@@ -346,6 +508,18 @@ def _prepare_image_for_display(img: np.ndarray) -> np.ndarray:
 
 
 def _segmentation_white_background(image: np.ndarray) -> np.ndarray:
+    """Copy an RGB segmentation display and change black background pixels to white.
+
+    Parameters
+    ----------
+    image : numpy.ndarray
+        Input image array; channel order and normalization follow the calling pipeline.
+
+    Returns
+    -------
+    numpy.ndarray
+        Copy of the RGB segmentation with black background pixels changed to white.
+    """
     image = np.asarray(image)
 
     if image.ndim != 3 or image.shape[-1] != 3:
@@ -368,6 +542,26 @@ def _prepare_for_image_grid(
     *,
     is_segmentation: bool,
 ) -> np.ndarray:
+    """Resize and normalize an image for the comparison grid.
+
+    Parameters
+    ----------
+    image : numpy.ndarray
+        Input image array; channel order and normalization follow the calling pipeline.
+    is_segmentation : bool
+        Whether the input is a label or segmentation display requiring nearest-neighbor
+        resizing.
+
+    Returns
+    -------
+    numpy.ndarray
+        Image normalized and sized for its grid cell.
+
+    Raises
+    ------
+    ValueError
+        Unsupported image shape for image grid: {image.shape}
+    """
     image = prepare_image(
         image,
         is_segmentation=is_segmentation,
@@ -410,6 +604,22 @@ def _clip_inset_coords(
     inset_coords: tuple[int, int],
     inset_side_length: int,
 ) -> tuple[int, int]:
+    """Clip inset coordinates to the available image extent.
+
+    Parameters
+    ----------
+    image : numpy.ndarray
+        Input image array; channel order and normalization follow the calling pipeline.
+    inset_coords : tuple[int, int]
+        Pixel coordinates of the zoomed inset origin.
+    inset_side_length : int
+        Inset side length in pixels.
+
+    Returns
+    -------
+    tuple[int, int]
+        Tuple containing ``x``, ``y``, in that order.
+    """
     h, w = image.shape[:2]
     x, y = inset_coords
 
@@ -426,6 +636,21 @@ def _add_inset_overlay(
     inset_side_length: int,
     title: str | None = None,
 ) -> None:
+    """Show an image with a highlighted crop and a zoomed inset.
+
+    Parameters
+    ----------
+    ax : Axes
+        Matplotlib axis receiving the plot or formatting changes.
+    image : numpy.ndarray
+        Input image array; channel order and normalization follow the calling pipeline.
+    inset_coords : tuple[int, int]
+        Pixel coordinates of the zoomed inset origin.
+    inset_side_length : int
+        Inset side length in pixels.
+    title : str | None
+        Text displayed as the plot or panel title. Default is ``None``.
+    """
     ax.imshow(image)
 
     x, y = _clip_inset_coords(
@@ -501,6 +726,31 @@ def _plot_identity_scatter(
     legend: bool = False,
     legend_fontsize: int | None = None,
 ) -> None:
+    """Plot paired numeric measurements with an identity line and shared axis range.
+
+    Parameters
+    ----------
+    ax : Axes
+        Matplotlib axis receiving the plot or formatting changes.
+    data : pandas.DataFrame
+        Input data consumed by this analysis or plotting operation.
+    x_col : str
+        DataFrame column plotted on the horizontal axis.
+    y_col : str
+        DataFrame column plotted on the vertical axis.
+    title : str
+        Text displayed as the plot or panel title.
+    xlabel : str
+        Horizontal-axis label.
+    ylabel : str
+        Vertical-axis label.
+    hue_col : str | None
+        Optional DataFrame column used to group point colors. Default is ``None``.
+    legend : bool
+        Whether to display a legend. Default is ``False``.
+    legend_fontsize : int | None
+        Legend font size in points. Default is ``None``.
+    """
     plot_data = data.copy()
 
     plot_data[x_col] = pd.to_numeric(plot_data[x_col], errors="coerce")
@@ -571,6 +821,30 @@ def prepare_instance_segmentation_panel_data(
     inset_start: tuple[int, int] = (210, 200),
     inset_size: int = 100,
 ) -> dict[str, Any]:
+    """Run the example segmentation and prepare cropped intermediate-stage panels.
+
+    Parameters
+    ----------
+    model_output_dir : str
+        Directory containing trained model checkpoints and training outputs.
+    ext_images_dir : str
+        Root directory containing external microscopy image sets.
+    validation_results_dir : str
+        Directory containing cached validation tables and analysis results.
+    redo_analysis : bool
+        Whether to recompute analysis instead of using available cached results. Default is
+        ``False``.
+    inset_start : tuple[int, int]
+        Starting pixel coordinates of the inset. Default is ``(210, 200)``.
+    inset_size : int
+        Inset side length in pixels. Default is ``100``.
+
+    Returns
+    -------
+    dict[str, Any]
+        Result mapping with keys ``img_disp``, ``steps``, ``inst_baseline_rgb``,
+        ``inst_instance_segmenter_rgb``.
+    """
     unet_base_config = copy.deepcopy(UNET_CONFIG)
     instance_seg_config = _as_instance_cfg(INSTANCE_CONFIG)
 
@@ -659,13 +933,48 @@ REAL_METRICS = (
 
 
 def _validate_metric_level(metric_level: str) -> str:
+    """Check that a supported unit of comparison was requested.
+
+    Parameters
+    ----------
+    metric_level : str
+        Use PER_IMAGE for image-level records or PER_TILE for separate tiles.
+
+    Returns
+    -------
+    str
+        The unchanged level identifier.
+
+    Raises
+    ------
+    ValueError
+        The level is neither PER_IMAGE nor PER_TILE.
+    """
     if metric_level not in METRIC_LEVELS:
         raise ValueError(f"metric_level must be one of {METRIC_LEVELS}, got {metric_level!r}")
     return metric_level
 
 
 def _read_metric_csv(path: str | Path) -> pd.DataFrame:
-    """Load a result CSV. Also handle fully quoted rows in exported CSV copies."""
+    """Read metrics, accounting for exports with entire rows in quotes.
+
+    Parameters
+    ----------
+    path : str | Path
+        Path to the input CSV.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Parsed result records with the original column names.
+
+    Raises
+    ------
+    FileNotFoundError
+        The results file is absent.
+    ValueError
+        A quoted record does not match the header width.
+    """
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(f"Required Figure 3 results file not found: {path}")
@@ -688,12 +997,39 @@ def _read_metric_csv(path: str | Path) -> pd.DataFrame:
 
 
 def _require_metric_columns(df: pd.DataFrame, columns: list[str] | tuple[str, ...], source: str) -> None:
+    """Check for the fields required by the panel.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        Table of validation records.
+    columns : list[str] | tuple[str, ...]
+        Names of required columns.
+    source : str
+        Source label for diagnostic messages.
+    """
     missing = sorted(set(columns).difference(df.columns))
     if missing:
         raise KeyError(f"{source}: missing required columns {missing}")
 
 
 def _make_numeric(df: pd.DataFrame, metrics: tuple[str, ...], source: str) -> pd.DataFrame:
+    """Convert selected metrics to numeric values and check their range.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        Table of validation records.
+    metrics : tuple[str, ...]
+        Names of the measurements to load or check.
+    source : str
+        Source label for diagnostic messages.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Table with the requested numeric columns.
+    """
     _require_metric_columns(df, metrics, source)
     df = df.copy()
     for metric in metrics:
@@ -708,7 +1044,27 @@ def _make_numeric(df: pd.DataFrame, metrics: tuple[str, ...], source: str) -> pd
 def _paired_metric_frame(
     df: pd.DataFrame, metric: str, methods: tuple[str, ...]
 ) -> pd.DataFrame:
-    """Retain only observations scored by every listed algorithm."""
+    """Select observations measured by every requested method.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        Table of validation records.
+    metric : str
+        Measurement column to display or compare.
+    methods : tuple[str, ...]
+        Algorithm names in the desired comparison order.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per complete observation and method, in the requested method order.
+
+    Raises
+    ------
+    ValueError
+        Keys are repeated, a method is absent or no complete observations remain.
+    """
     _require_metric_columns(df, ("image_id", "algorithm", metric), "comparison")
     subset = df.loc[df["algorithm"].isin(methods), ["image_id", "algorithm", metric]].copy()
     if subset.duplicated(["image_id", "algorithm"]).any():
@@ -726,7 +1082,21 @@ def _paired_metric_frame(
 def _load_simulated_validation(
     validation_results_dir: str, metric_level: str,
 ) -> pd.DataFrame:
-    """Panel C: only the small, tiles-trained UNet and saved per-tile F1."""
+    """Load small-UNet validation scores from the tiles configuration.
+
+    Parameters
+    ----------
+    validation_results_dir : str
+        Directory containing the saved validation results.
+    metric_level : str
+        Use PER_IMAGE for image-level records or PER_TILE for separate tiles.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Tile scores or the mean of available tile scores per sample. The latter is not
+        a full-image F1 calculation.
+    """
     path = Path(validation_results_dir) / "training_val_small_tiles_inst_seg.csv"
     df = _read_metric_csv(path)
     _require_metric_columns(
@@ -761,7 +1131,22 @@ def _load_real_annotations(
     validation_results_dir: str, metric_level: str,
     metrics: tuple[str, ...] = REAL_METRICS,
 ) -> pd.DataFrame:
-    """Human annotated microscopy: matched UNet and Cellpose tile/image rows."""
+    """Read real microscopy measurements for UNet and Cellpose.
+
+    Parameters
+    ----------
+    validation_results_dir : str
+        Directory containing the saved validation results.
+    metric_level : str
+        Use PER_IMAGE for image-level records or PER_TILE for separate tiles.
+    metrics : tuple[str, ...], optional
+        Names of the measurements to load or check. Default is ``REAL_METRICS``.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Image identifiers, method labels and requested manual-reference metrics.
+    """
     path = Path(validation_results_dir) / "manual_segmentation_comparison_v2.csv"
     df = _read_metric_csv(path)
     _require_metric_columns(
@@ -800,7 +1185,20 @@ def _load_real_annotations(
 def _load_simulated_testing(
     validation_results_dir: str, metric_level: str,
 ) -> pd.DataFrame:
-    """Panel E: small-UNet / Cellpose / ImageJ from common CPIJ CSV."""
+    """Load the simulated test results at the selected evaluation level.
+
+    Parameters
+    ----------
+    validation_results_dir : str
+        Directory containing the saved validation results.
+    metric_level : str
+        Use PER_IMAGE for image-level records or PER_TILE for separate tiles.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Observation identifiers, method labels and the primary center score.
+    """
     path = Path(validation_results_dir) / "testing_val_CPIJ_small_inst_seg.csv"
     df = _read_metric_csv(path)
     _require_metric_columns(
@@ -839,7 +1237,26 @@ def _plot_metric_boxstrip(
     *,
     max_strip_points: int | None = 400,
 ) -> None:
-    """White boxes, full-range whiskers, and black-edged gray strip points."""
+    """Draw box plots with full-range whiskers and overlaid observations.
+
+    Parameters
+    ----------
+    ax : Axes
+        Axes on which to draw or position the panel label.
+    data : pandas.DataFrame
+        Long-form score records by method.
+    metric : str
+        Measurement column to display or compare.
+    methods : tuple[str, ...]
+        Algorithm names in the desired comparison order.
+    title : str
+        Text above the plot.
+    ylabel : str
+        Vertical axis label.
+    max_strip_points : int | None, optional
+        Limit on displayed strip points. None shows all points. The box plot uses the
+        full selection. Default is ``400``.
+    """
     df = data.loc[data["algorithm"].isin(methods), ["algorithm", metric]].dropna()
     if df.empty:
         raise ValueError(f"No data for {title}: {metric}")
@@ -894,8 +1311,39 @@ def prepare_model_evaluation_panel_data(
     redo_analysis: bool = False,
     metric_level: Literal["PER_IMAGE", "PER_TILE"] = "PER_IMAGE",
 ) -> dict[str, Any]:
-    """Load matched comparisons for panels C–E and unchanged image grid F.
+    """Load the quantitative comparisons and image examples for Figure 3.
 
+    Parameters
+    ----------
+    validation_results_dir : str
+        Directory containing the saved validation results.
+    model_output_dir : str
+        Directory containing the trained model checkpoints.
+    model_file : str, optional
+        UNet checkpoint filename. Default is ``'best_small_tiles_S512_seed187.pth'``.
+    unet_size : Literal['small', 'medium', 'large'], optional
+        UNet checkpoint size to use. Default is ``'small'``.
+    comparison_images : Literal['external_images', 'tiles'], optional
+        Comparison source; the main figure requires tiles. Default is ``'tiles'``.
+    redo_analysis : bool, optional
+        Rebuild the full-resolution image cache. Default is ``False``.
+    metric_level : Literal['PER_IMAGE', 'PER_TILE'], optional
+        Use PER_IMAGE for image-level records or PER_TILE for separate tiles. Default
+        is ``'PER_IMAGE'``.
+
+    Returns
+    -------
+    dict[str, Any]
+        Validation, real-image and test tables, the image cache data and the selected
+        level.
+
+    Raises
+    ------
+    ValueError
+        The level, model size or comparison source is unsupported.
+
+    Notes
+    -----
     Only the small UNet and the tiles configuration are used in the main figure;
     the old arguments are retained for call-site compatibility.
     """
@@ -933,6 +1381,25 @@ def prepare_figure_3_data(
     ext_images_dir: str,
     metric_level: Literal["PER_IMAGE", "PER_TILE"] = "PER_IMAGE",
 ) -> dict[str, Any]:
+    """Collect segmentation steps and model evaluation data for Figure 3.
+
+    Parameters
+    ----------
+    validation_results_dir : str
+        Directory containing the saved validation results.
+    model_output_dir : str
+        Directory containing the trained model checkpoints.
+    ext_images_dir : str
+        Source directory of external microscopy examples.
+    metric_level : Literal['PER_IMAGE', 'PER_TILE'], optional
+        Use PER_IMAGE for image-level records or PER_TILE for separate tiles. Default
+        is ``'PER_IMAGE'``.
+
+    Returns
+    -------
+    dict[str, Any]
+        Panel inputs grouped by segmentation and evaluation task.
+    """
     return {
         "instance_segmentation": prepare_instance_segmentation_panel_data(
             model_output_dir=model_output_dir,
@@ -955,8 +1422,21 @@ def _generate_main_figure(
     figure_data: dict[str, Any],
     figure_output_dir: str,
     figure_name: str,
-    inset_coords: Optional[dict[str, tuple[int, int]]] = None,
+    inset_coords: dict[str, tuple[int, int]] | None = None,
 ) -> None:
+    """Draw and save the segmentation workflow and its quantitative comparisons.
+
+    Parameters
+    ----------
+    figure_data : dict[str, Any]
+        Prepared input tables and image data for the figure.
+    figure_output_dir : str
+        Destination directory for the rendered figures.
+    figure_name : str
+        Output filename stem.
+    inset_coords : Optional[dict[str, tuple[int, int]]], optional
+        Optional mapping of image names to zoom coordinates. Default is ``None``.
+    """
     if inset_coords is None:
         inset_coords = INSET_COORDS
 
@@ -979,6 +1459,19 @@ def _generate_main_figure(
         gs: SubplotSpec,
         subfigure_label: str,
     ) -> None:
+        """Plot the instance segmentation steps.
+
+        Parameters
+        ----------
+        fig : Figure
+            Matplotlib figure receiving the panel.
+        ax : Axes
+            Axes on which to draw or position the panel label.
+        gs : SubplotSpec
+            Subplot slot for this panel and its child axes.
+        subfigure_label : str
+            Letter displayed beside the panel.
+        """
         ax.axis("off")
         utils.figure_label(ax, subfigure_label, x=0)
 
@@ -1012,6 +1505,19 @@ def _generate_main_figure(
         gs: SubplotSpec,
         subfigure_label: str,
     ) -> None:
+        """Plot conventional and instance segmentation beside the source image.
+
+        Parameters
+        ----------
+        fig : Figure
+            Matplotlib figure receiving the panel.
+        ax : Axes
+            Axes on which to draw or position the panel label.
+        gs : SubplotSpec
+            Subplot slot for this panel and its child axes.
+        subfigure_label : str
+            Letter displayed beside the panel.
+        """
         ax.axis("off")
         utils.figure_label(ax, subfigure_label, x=0)
 
@@ -1044,6 +1550,19 @@ def _generate_main_figure(
         gs: SubplotSpec,
         subfigure_label: str,
     ) -> None:
+        """Plot the simulated validation center F1 distribution.
+
+        Parameters
+        ----------
+        fig : Figure
+            Matplotlib figure receiving the panel.
+        ax : Axes
+            Axes on which to draw or position the panel label.
+        gs : SubplotSpec
+            Subplot slot for this panel and its child axes.
+        subfigure_label : str
+            Letter displayed beside the panel.
+        """
         ax.axis("off")
         utils.figure_label(ax, subfigure_label, x=0)
         plot_ax = fig.add_subplot(gs.subgridspec(1, 1)[0])
@@ -1059,6 +1578,19 @@ def _generate_main_figure(
         gs: SubplotSpec,
         subfigure_label: str,
     ) -> None:
+        """Plot paired center F1 on real annotated images.
+
+        Parameters
+        ----------
+        fig : Figure
+            Matplotlib figure receiving the panel.
+        ax : Axes
+            Axes on which to draw or position the panel label.
+        gs : SubplotSpec
+            Subplot slot for this panel and its child axes.
+        subfigure_label : str
+            Letter displayed beside the panel.
+        """
         ax.axis("off")
         utils.figure_label(ax, subfigure_label, x=0)
         plot_ax = fig.add_subplot(gs.subgridspec(1, 1)[0])
@@ -1074,6 +1606,19 @@ def _generate_main_figure(
         gs: SubplotSpec,
         subfigure_label: str,
     ) -> None:
+        """Plot paired center F1 on simulated test images.
+
+        Parameters
+        ----------
+        fig : Figure
+            Matplotlib figure receiving the panel.
+        ax : Axes
+            Axes on which to draw or position the panel label.
+        gs : SubplotSpec
+            Subplot slot for this panel and its child axes.
+        subfigure_label : str
+            Letter displayed beside the panel.
+        """
         ax.axis("off")
         utils.figure_label(ax, subfigure_label, x=0)
         plot_ax = fig.add_subplot(gs.subgridspec(1, 1)[0])
@@ -1090,6 +1635,23 @@ def _generate_main_figure(
         gs: SubplotSpec,
         subfigure_label: str,
     ) -> None:
+        """Draw panel F of Figure 3 on the supplied figure and subplot grid.
+
+        Parameters
+        ----------
+        fig : Figure
+            Matplotlib figure containing the subplot grid.
+        ax : Axes
+            Matplotlib axis receiving the plot or formatting changes.
+        gs : SubplotSpec
+            Subplot specification defining the area available to this panel.
+        subfigure_label : str
+            Panel label drawn next to the subplot.
+
+        Notes
+        -----
+        Uses the panel data and display settings prepared by this module. Adds artists to the supplied Matplotlib figure.
+        """
         ax.axis("off")
         utils.figure_label(ax, subfigure_label, x=0)
 
@@ -1250,6 +1812,24 @@ def figure_3_generation(
     metric_level: Literal["PER_IMAGE", "PER_TILE"] = "PER_IMAGE",
     **kwargs
 ) -> None:
+    """Prepare and export Figure 3 at image or tile level.
+
+    Parameters
+    ----------
+    validation_results_dir : str
+        Directory containing the saved validation results.
+    figure_output_dir : str
+        Destination directory for the rendered figures.
+    model_output_dir : str
+        Directory containing the trained model checkpoints.
+    ext_images_dir : str
+        Source directory of external microscopy examples.
+    metric_level : Literal['PER_IMAGE', 'PER_TILE'], optional
+        Use PER_IMAGE for image-level records or PER_TILE for separate tiles. Default
+        is ``'PER_IMAGE'``.
+    **kwargs : dict
+        Additional options accepted by the shared figure-generation interface.
+    """
     _generate_main_figure(
         figure_data=prepare_figure_3_data(
             validation_results_dir=validation_results_dir,

@@ -1,46 +1,46 @@
-import os
-import numpy as np
-import torch
-import signal
-from torch.utils.data import Dataset, DataLoader
+"""Create and load tiled microscopy datasets in HDF5 and on disk."""
 import glob
 import json
+import os
+import signal
+from collections.abc import Sequence
+from typing import Any
+
 import h5py
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
-from typing import Optional, Sequence, List, Tuple, Any, Dict
-
-from .image_dataset import SimCellsDataset, ExternalCellsTilesDataset
-
-from .image_simulation import default_scene, default_camera
 from .config import UNET_MEAN, UNET_STD
-
+from .image_dataset import ExternalCellsTilesDataset, SimCellsDataset
+from .image_simulation import default_camera, default_scene
 from .io_utils import (
+    flush_safe_file,
     imwrite_tiff_tifffile,
-    scale_to_10bit,
     init_or_validate_varT_in_file,
     jsonify,
-    flush_safe_file,
-    setup_stop_flag
+    scale_to_10bit,
+    setup_stop_flag,
 )
-
 from .utils import (
     collate_no_meta,
     crop_rect,
+    crop_sim_meta_to_tile,
+    make_center_heatmap,
+    make_center_stem_from_centers,
+    make_energy_from_instances,
+    make_soft_boundary_from_instances,
     pad_to_square,
     resize_map,
-    make_soft_boundary_from_instances,
-    make_center_stem_from_centers,
-    make_center_heatmap,
-    make_energy_from_instances,
-    crop_sim_meta_to_tile,
 )
 
 
 class H5CellsDataset(Dataset):
-    """
-    Generic HDF5-backed dataset for cells/tiles.
+    """Generic HDF5-backed dataset for cells/tiles.
 
+    Notes
+    -----
     Supports:
       - Tiled layout (created from ExternalCellsTilesDataset or similar):
           /imgs: float32 [N, T_max, 3, S, S]
@@ -70,10 +70,26 @@ class H5CellsDataset(Dataset):
       }
     """
 
-    def __init__(self, h5_path: str, indices: Optional[Sequence[int]] = None):
+    def __init__(self, h5_path: str, indices: Sequence[int] | None = None):
+        """Inspect HDF5 image shapes and validate an optional subset of record indices.
+
+        Parameters
+        ----------
+        h5_path : str
+            Path to the simulated-image HDF5 dataset.
+        indices : Optional[Sequence[int]]
+            Optional subset of dataset record indices. Default is ``None``.
+
+        Raises
+        ------
+        RuntimeError
+            HDF5 file must contain datasets 'inst' and 'meta'.
+        ValueError
+            indices must be 1D indices out of range
+        """
         super().__init__()
         self.h5_path = str(h5_path)
-        self._h5: Optional[h5py.File] = None
+        self._h5: h5py.File | None = None
         self._imgs = self._tgts = self._inst = self._meta = None
 
         # lightweight probe to read shapes; no persistent handle here
@@ -102,6 +118,13 @@ class H5CellsDataset(Dataset):
             self.idx = idx
 
     def __len__(self) -> int:
+        """Return the number of selected HDF5 records.
+
+        Returns
+        -------
+        int
+            The number of selected HDF5 records.
+        """
         return int(self.idx.shape[0])
 
     def _ensure_open(self):
@@ -114,7 +137,20 @@ class H5CellsDataset(Dataset):
             self._meta = self._h5["meta"]
 
     def _normalize_imgs(self, imgs: torch.Tensor) -> torch.Tensor:
-        """
+        """Normalize image tiles using the configured channel means and standard deviations.
+
+        Parameters
+        ----------
+        imgs : torch.Tensor
+            Images included in the current grid or batch.
+
+        Returns
+        -------
+        torch.Tensor
+            Normalized tiles with the same shape as the input.
+
+        Notes
+        -----
         imgs: [T, 3, S, S], float32, values in [0,1]
         returns: normalized imgs with per-channel (x - mean) / std
         """
@@ -123,6 +159,18 @@ class H5CellsDataset(Dataset):
         return (imgs - mean) / std
 
     def __getitem__(self, i: int):
+        """Read image tiles, targets, instance labels, and decoded metadata for one record.
+
+        Parameters
+        ----------
+        i : int
+            Zero-based index of the HDF5 record to read.
+
+        Returns
+        -------
+        tuple
+            Tuple containing ``imgs_t``, ``tgts_t``, ``extras``, in that order.
+        """
         self._ensure_open()
         k = int(self.idx[i])
 
@@ -161,6 +209,7 @@ class H5CellsDataset(Dataset):
         return imgs_t, tgts_t, extras
 
     def close(self):
+        """Close the lazy HDF5 handle and clear cached dataset references."""
         if self._h5 is not None:
             try:
                 self._h5.close()
@@ -170,24 +219,51 @@ class H5CellsDataset(Dataset):
             self._imgs = self._tgts = self._inst = self._meta = None
 
     def __del__(self):
+        """Close the HDF5 handle when the dataset object is destroyed."""
         self.close()
 
 class TiledH5Dataset(H5CellsDataset):
-    """
-    Backwards-compatible alias for tiled H5 datasets.
+    """Backwards-compatible alias for tiled H5 datasets.
 
+    Notes
+    -----
     Same behaviour as H5CellsDataset, but keeps the old name.
     """
-    def __init__(self, h5_path: str, indices: Optional[Sequence[int]] = None):
+    def __init__(self, h5_path: str, indices: Sequence[int] | None = None):
+        """Initialize the shared HDF5 reader for a tiled dataset.
+
+        Parameters
+        ----------
+        h5_path : str
+            Path to the simulated-image HDF5 dataset.
+        indices : Optional[Sequence[int]]
+            Optional subset of dataset record indices. Default is ``None``.
+        """
         super().__init__(h5_path=h5_path, indices=indices)
 
 class DiskSimCellsDataset(H5CellsDataset):
-    """
-    Backwards-compatible alias for single-tile H5 datasets.
+    """Backwards-compatible alias for single-tile H5 datasets.
 
+    Notes
+    -----
     Optionally checks that T_max == 1.
     """
-    def __init__(self, h5_path: str, indices: Optional[Sequence[int]] = None):
+    def __init__(self, h5_path: str, indices: Sequence[int] | None = None):
+        """Initialize the HDF5 reader and require exactly one tile per record.
+
+        Parameters
+        ----------
+        h5_path : str
+            Path to the simulated-image HDF5 dataset.
+        indices : Optional[Sequence[int]]
+            Optional subset of dataset record indices. Default is ``None``.
+
+        Raises
+        ------
+        ValueError
+            DiskSimCellsDataset expects T_max == 1, got {self.T_max}. Use H5CellsDataset or
+            TiledH5Dataset instead.
+        """
         super().__init__(h5_path=h5_path, indices=indices)
         # optional sanity: enforce single tile layout if you want
         if self.T_max != 1:
@@ -200,13 +276,13 @@ def create_sim_cells_dataset_h5(
     out_path: str,
     length: int,
     mode: str = "crop_well_resize",            # "pad_resize" | "crop_well_resize" | "tiles" | "fullres"
-    n_tiles: Optional[int] = 1,                # >0 random tiles, -1 = full cover, None/0 -> 1
+    n_tiles: int | None = 1,                # >0 random tiles, -1 = full cover, None/0 -> 1
     tile_overlap: int = 64,
     target: int = 512,
     rng_seed: int = 187,
     gen_batch_size: int = 16,
     num_workers_gen: int = 16,
-    compression: Optional[str] = "lzf",
+    compression: str | None = "lzf",
     flush_every: int = 8,
     resume: bool = True,
     camera_cfg=None,
@@ -214,9 +290,58 @@ def create_sim_cells_dataset_h5(
     camera_style_cfg=None,
     camera_style_registry=None
 ):
-    """
-    Pre-allocate a single HDF5 and append EXACT tensors from SimCellsDataset.__getitem__:
+    """Pre-allocate a single HDF5 and append EXACT tensors from SimCellsDataset.__getitem__:
 
+    Parameters
+    ----------
+    out_path : str
+        Path where the generated output file is written.
+    length : int
+        Total number of simulated image records requested for the HDF5 dataset.
+    mode : str
+        Image preparation mode passed to SimCellsDataset: padding/resizing, well cropping,
+        tiling, or supported full-resolution output. Default is ``'crop_well_resize'``.
+    n_tiles : Optional[int]
+        Number of tiles per sample; -1 requests full coverage where supported. Default is
+        ``1``.
+    tile_overlap : int
+        Overlap between adjacent tiles, in pixels. Default is ``64``.
+    target : int
+        Side length of the output square image tiles, in pixels. Default is ``512``.
+    rng_seed : int
+        Seed used to initialize random sampling. Default is ``187``.
+    gen_batch_size : int
+        Number of simulated samples generated in each batch. Default is ``16``.
+    num_workers_gen : int
+        Number of worker processes used for sample generation. Default is ``16``.
+    compression : Optional[str]
+        HDF5 compression filter name, or None to disable compression. Default is ``'lzf'``.
+    flush_every : int
+        Number of written records between explicit buffer flushes. Default is ``8``.
+    resume : bool
+        Whether to continue an existing output dataset from its stored progress. Default is
+        ``True``.
+    camera_cfg : object
+        Configuration controlling simulated image dimensions. Default is ``None``.
+    scene_cfg : object
+        Configuration controlling the simulated well and cell scene. Default is ``None``.
+    camera_style_cfg : object
+        Configuration selecting the camera-style distribution. Default is ``None``.
+    camera_style_registry : object
+        Mapping of camera-style names to their rendering parameters. Default is ``None``.
+
+    Returns
+    -------
+    object
+        Path to the HDF5 dataset containing simulated samples.
+
+    Raises
+    ------
+    RuntimeError
+        Empty dataset (length=0).
+
+    Notes
+    -----
       /imgs: float32 [N, T, 3, S, S]
       /tgts: float32 [N, T, C, S, S]
       /inst: int32   [N, T, S, S]
@@ -309,6 +434,18 @@ def create_sim_cells_dataset_h5(
         last_flush = 0
 
         def _ensure_tile_dim(n_tiles_needed: int):
+            """Grow the HDF5 tile dimension when a batch requires more tile slots.
+
+            Parameters
+            ----------
+            n_tiles_needed : int
+                Minimum tile-axis capacity required for the next write.
+
+            Returns
+            -------
+            object
+                Tile capacity after any required expansion.
+            """
             cur_T = int(f.attrs.get("T", 1))
             if n_tiles_needed <= cur_T:
                 return cur_T
@@ -320,6 +457,24 @@ def create_sim_cells_dataset_h5(
             return new_T
 
         def _write_slice(imgs, tgts, inst, metas):
+            """Write the next simulated batch into HDF5 and advance progress and record counters.
+
+            Parameters
+            ----------
+            imgs : torch.Tensor or numpy.ndarray
+                Images included in the current grid or batch.
+            tgts : torch.Tensor or numpy.ndarray
+                Target arrays aligned with the corresponding image tiles.
+            inst : numpy.ndarray
+                Integer instance-label image with background label zero.
+            metas : object
+                Per-image metadata records corresponding to the tensor batch.
+
+            Returns
+            -------
+            int or object
+                Number of samples written from the batch.
+            """
             nonlocal written, last_flush
             # imgs: [B, T, 3, S, S]
             B, T, _, _, _ = imgs.shape
@@ -398,15 +553,50 @@ def create_external_cells_h5_tiles(
     tile_overlap: int = 64,
     heal_radius: int = 1,
     num_workers: int = 4,
-    compression: Optional[str] = "lzf",
+    compression: str | None = "lzf",
     flush_every: int = 8,
     resume: bool = True,
     transforms=None,
 ):
-    """
-    Export external images (with *_mask.tif + *_data.csv) into an HDF5 that
+    """Export external images (with *_mask.tif + *_data.csv) into an HDF5 that
     mirrors create_sim_cells_dataset_h5:
 
+    Parameters
+    ----------
+    root_dir : str
+        Root directory containing source images and matching annotations.
+    out_path : str
+        Path where the generated output file is written.
+    target : int
+        Side length of the output square image tiles, in pixels. Default is ``512``.
+    tile_overlap : int
+        Overlap between adjacent tiles, in pixels. Default is ``64``.
+    heal_radius : int
+        Radius used to fill narrow gaps before regrowing instance labels. Default is ``1``.
+    num_workers : int
+        Number of DataLoader worker processes. Default is ``4``.
+    compression : Optional[str]
+        HDF5 compression filter name, or None to disable compression. Default is ``'lzf'``.
+    flush_every : int
+        Number of written records between explicit buffer flushes. Default is ``8``.
+    resume : bool
+        Whether to continue an existing output dataset from its stored progress. Default is
+        ``True``.
+    transforms : callable or None
+        Optional joint image/target transformation callable. Default is ``None``.
+
+    Returns
+    -------
+    object
+        Path to the exported external tile dataset.
+
+    Raises
+    ------
+    RuntimeError
+        Empty dataset (no external pairs found).
+
+    Notes
+    -----
         /imgs: float32 [N, T, 3, S, S]
         /tgts: float32 [N, T, 4, S, S]
         /inst: int32   [N, T, S, S]
@@ -481,6 +671,18 @@ def create_external_cells_h5_tiles(
         )
 
         def _ensure_tile_dim(n_tiles_needed: int):
+            """Grow image, target, and instance datasets to fit additional tile slots.
+
+            Parameters
+            ----------
+            n_tiles_needed : int
+                Minimum tile-axis capacity required for the next write.
+
+            Returns
+            -------
+            object
+                Tile capacity after any required expansion.
+            """
             cur_T = int(f.attrs.get("T", 1))
             if n_tiles_needed <= cur_T:
                 return cur_T
@@ -493,6 +695,21 @@ def create_external_cells_h5_tiles(
 
         def _write_one(index: int, imgs_t: torch.Tensor, tgts_t: torch.Tensor, inst_t: torch.Tensor, meta_one: dict):
             # imgs_t: [T,3,S,S], tgts_t: [T,4,S,S], inst_t: [T,S,S]
+            """Write one tiled image record, zero unused slots, and serialize its metadata.
+
+            Parameters
+            ----------
+            index : int
+                Zero-based position of the item to read or process.
+            imgs_t : torch.Tensor
+                Image tensor batch produced by the dataset loader.
+            tgts_t : torch.Tensor
+                Target tensor batch produced by the dataset loader.
+            inst_t : torch.Tensor
+                Integer instance-label tensor corresponding to the image tiles.
+            meta_one : dict
+                Metadata mapping for the image record being written.
+            """
             T = int(imgs_t.shape[0])
             _ensure_tile_dim(T)
 
@@ -570,23 +787,52 @@ def create_external_cells_h5_tiles(
 def export_h5_to_tiff(
     h5_path: str,
     out_dir: str,
-    n_images: Optional[int] = None,           # cap how many to export
-    indices: Optional[Sequence[int]] = None,  # explicit sample indices
+    n_images: int | None = None,           # cap how many to export
+    indices: Sequence[int] | None = None,  # explicit sample indices
     scale_mode: str = "clip01",               # 'clip01' | 'minmax' | 'percentile'
-    scale_percentiles: Tuple[float, float] = (1.0, 99.0),
+    scale_percentiles: tuple[float, float] = (1.0, 99.0),
     overwrite: bool = False,
 ) -> None:
-    """
-    Open the HDF5 once (context manager) and export up to n_images
+    """Open the HDF5 once (context manager) and export up to n_images
     from /imgs as 10-bit data (0..1023) stored in uint16 TIFFs via OpenCV.
 
+    Parameters
+    ----------
+    h5_path : str
+        Path to the simulated-image HDF5 dataset.
+    out_dir : str
+        Directory in which generated outputs are stored.
+    n_images : Optional[int]
+        Number of image records requested or retained. Default is ``None``.
+    indices : Optional[Sequence[int]]
+        Optional subset of dataset record indices. Default is ``None``.
+    scale_mode : str
+        Intensity-scaling method used while reading source image tiles. Default is
+        ``'clip01'``.
+    scale_percentiles : Tuple[float, float]
+        Lower and upper percentiles used for intensity scaling. Default is ``(1.0, 99.0)``.
+    overwrite : bool
+        If True, permit replacement of existing output as implemented by this operation.
+        Default is ``False``.
+
+    Raises
+    ------
+    KeyError
+        Missing dataset '{key}' in HDF5.
+    ValueError
+        indices out of range
+    FileExistsError
+        File exists: {out_path}. Set overwrite=True to replace.
+
+    Notes
+    -----
     Channel handling:
       - C == 3  -> one 3-channel TIFF (H,W,3)
       - C == 1  -> one single-channel TIFF (H,W)
       - C  > 3  -> one TIFF per channel: *_c{idx}.tif
     """
     os.makedirs(out_dir, exist_ok=True)
-    written: List[str] = []
+    written: list[str] = []
 
     with h5py.File(h5_path, "r", libver="latest", swmr=True) as f:
         # basic checks
@@ -664,16 +910,56 @@ def create_tiled_from_fullres(
     boundary_soft_band: int = 2,
     boundary_sigma: float = 1.0,
     center_sigma: float = 1.0,
-    compression: Optional[str] = "lzf",          # None | "lzf" | "gzip"
-    compression_level: Optional[int] = None,     # for gzip
+    compression: str | None = "lzf",          # None | "lzf" | "gzip"
+    compression_level: int | None = None,     # for gzip
     flush_every: int = 16,
     resume: bool = True,
     progress_desc: str = "export tiled h5",
-) -> Tuple[int, int, int]:
-    """
-    Read a full-res validation HDF5 file created by create_validation_h5_fullres
-    and build a tiled HDF5 file where each full image is split into fixed tiles.
+) -> tuple[int, int, int]:
+    """Convert full-resolution validation scenes into fixed-size overlapping tiles.
 
+    Parameters
+    ----------
+    in_path : str
+        Path of the source file read by this operation.
+    out_path : str
+        Path where the generated output file is written.
+    target : int
+        Side length of the output square image tiles, in pixels. Default is ``512``.
+    tile_overlap : int
+        Overlap between adjacent tiles, in pixels. Default is ``64``.
+    boundary_ring_width : int
+        Width of the inner boundary target ring, in pixels. Default is ``1``.
+    boundary_soft_band : int
+        Width of the softened boundary target band, in pixels. Default is ``2``.
+    boundary_sigma : float
+        Gaussian standard deviation used for boundary targets. Default is ``1.0``.
+    center_sigma : float
+        Gaussian standard deviation used for center heatmaps. Default is ``1.0``.
+    compression : Optional[str]
+        HDF5 compression filter name, or None to disable compression. Default is ``'lzf'``.
+    compression_level : Optional[int]
+        Compression level passed to the selected HDF5 filter. Default is ``None``.
+    flush_every : int
+        Number of written records between explicit buffer flushes. Default is ``16``.
+    resume : bool
+        Accepted by the interface but not read by this implementation. Default is ``True``.
+    progress_desc : str
+        Text displayed beside the processing progress bar. Default is ``'export tiled h5'``.
+
+    Returns
+    -------
+    Tuple[int, int, int]
+        Number of scenes, number of tiles per scene and side length of each square
+        tile in pixels.
+
+    Raises
+    ------
+    FileNotFoundError
+        Input H5 not found: {in_path}
+
+    Notes
+    -----
     Input file layout (full-res):
       /imgs: float32 [N, 1, 3, H_in, W_in]
       /tgts: float32 [N, 1, 4, H_in, W_in]   (ignored, we recompute per tile)
@@ -709,9 +995,6 @@ def create_tiled_from_fullres(
         - make_soft_boundary_from_instances
         - make_center_stem_from_centers + make_center_heatmap
         - make_energy_from_instances
-
-    Returns:
-        (N, T_tiles, target)
     """
 
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
@@ -720,6 +1003,15 @@ def create_tiled_from_fullres(
     stop = {"flag": False}
 
     def _handle_signal(signum, frame):
+        """Request a clean stop by setting the shared stop flag.
+
+        Parameters
+        ----------
+        signum : int
+            Accepted by the interface but not read by this implementation.
+        frame : types.FrameType or None
+            Accepted by the interface but not read by this implementation.
+        """
         stop["flag"] = True
 
     signal.signal(signal.SIGINT, _handle_signal)
@@ -746,7 +1038,7 @@ def create_tiled_from_fullres(
 
         if H_in <= th or W_in <= th:
             # fallback: single tile; handled in main loop
-            tile_coords: List[Tuple[int, int]] = [(0, 0)]
+            tile_coords: list[tuple[int, int]] = [(0, 0)]
             T_tiles = 1
         else:
             stride = max(1, th - tile_overlap)
@@ -786,7 +1078,7 @@ def create_tiled_from_fullres(
                 }
             )
 
-            dargs: Dict[str, Any] = {}
+            dargs: dict[str, Any] = {}
             if compression:
                 dargs["compression"] = compression
                 if compression == "gzip" and compression_level is not None:
@@ -844,6 +1136,7 @@ def create_tiled_from_fullres(
 
         # --- helpers for flushing ---
         def _flush_safe():
+            """Flush HDF5 buffers and attempt to synchronize the underlying file descriptor."""
             f_out.flush()
             try:
                 f_out.id.flush()
@@ -885,7 +1178,7 @@ def create_tiled_from_fullres(
                 imgs_scene = np.zeros((T_tiles, 3, target, target), dtype=np.float32)
                 tgts_scene = np.zeros((T_tiles, 4, target, target), dtype=np.float32)
                 inst_scene = np.zeros((T_tiles, target, target), dtype=np.int32)
-                tile_meta_list: List[Dict[str, Any]] = []
+                tile_meta_list: list[dict[str, Any]] = []
 
                 # small-image fallback (pad+resize)
                 if H_in <= th or W_in <= th:
@@ -909,7 +1202,7 @@ def create_tiled_from_fullres(
                     ).astype(np.float32)
 
                     # centers from instances
-                    centers: List[Tuple[int, int]] = []
+                    centers: list[tuple[int, int]] = []
                     lbl = inst_t
                     for k in range(1, int(lbl.max()) + 1):
                         ys, xs = np.where(lbl == k)
@@ -960,7 +1253,7 @@ def create_tiled_from_fullres(
                         meta_t = crop_sim_meta_to_tile(meta_full, y0, x0, th, th)
 
                         # centers from meta_t if available; else from instances
-                        centers: List[Tuple[int, int]] = []
+                        centers: list[tuple[int, int]] = []
                         if (
                             "centers" in meta_t
                             and isinstance(meta_t["centers"], (list, tuple))
@@ -1042,15 +1335,47 @@ def create_background_dataset_h5(
     root_dir: str,
     out_path: str,
     target: int = 512,
-    compression: Optional[str] = None,
+    compression: str | None = None,
     flush_every: int = 5000,
     write_batch_size: int = 256,
     glob_pattern: str = "**/*.npy",
 ):
-    """
-    Export background-only tiles from .npy files into an HDF5 file
+    """Export background-only tiles from .npy files into an HDF5 file
     with ONE tile per sample, i.e. T_max == 1.
 
+    Parameters
+    ----------
+    root_dir : str
+        Root directory containing source images and matching annotations.
+    out_path : str
+        Path where the generated output file is written.
+    target : int
+        Side length of the output square image tiles, in pixels. Default is ``512``.
+    compression : Optional[str]
+        HDF5 compression filter name, or None to disable compression. Default is ``None``.
+    flush_every : int
+        Number of written records between explicit buffer flushes. Default is ``5000``.
+    write_batch_size : int
+        Number of records buffered before writing a batch to disk. Default is ``256``.
+    glob_pattern : str
+        Filename pattern used to select input files. Default is ``'**/*.npy'``.
+
+    Returns
+    -------
+    object
+        Path to the exported HDF5 file of background tiles.
+
+    Raises
+    ------
+    RuntimeError
+        No .npy files found under: {root_dir} No tiles found in npy files
+    ValueError
+        Existing H5 length={int(f.attrs['length'])}, but current data has
+        total_tiles={total_tiles} Expected T=1, found T={int(f.attrs['T'])} target mismatch
+        with existing H5
+
+    Notes
+    -----
     Input
     -----
     Each .npy file contains either:
@@ -1064,8 +1389,6 @@ def create_background_dataset_h5(
       /inst: int32   [N_total_tiles, 1, target, target]      all zeros
       /meta: vlen JSON [N_total_tiles]
 
-    Notes
-    -----
     - writes in batches, not tile-by-tile
     - uses full-tile chunks to match access pattern
     - avoids frequent flushes
@@ -1079,6 +1402,26 @@ def create_background_dataset_h5(
     stop = setup_stop_flag()
 
     def _load_tiles(path: str) -> np.ndarray:
+        """Load finite RGB background tiles with the required dimensions and clip them to [0, 1].
+
+        Parameters
+        ----------
+        path : str
+            Filesystem path of the file or directory processed by this helper.
+
+        Returns
+        -------
+        numpy.ndarray
+            Finite RGB background tiles with the required dimensions and clip them to [0, 1].
+
+        Raises
+        ------
+        ValueError
+            {path}: expected [3,H,W] or [T,3,H,W], got {arr.shape} {path}: expected shape
+            [T,3,H,W], got {arr.shape} {path}: expected 3D or 4D array, got {arr.shape} {path}:
+            expected 3 channels, got {C} {path}: expected spatial size ({target},{target}), got
+            ({H},{W}) {path}: contains non-finite values
+        """
         arr = np.load(path, allow_pickle=False)
 
         if arr.ndim == 3:
@@ -1108,6 +1451,24 @@ def create_background_dataset_h5(
         return np.clip(arr, 0.0, 1.0)
 
     def _count_tiles(path: str) -> int:
+        """Count RGB tiles in a NumPy file while checking its channel layout.
+
+        Parameters
+        ----------
+        path : str
+            Filesystem path of the file or directory processed by this helper.
+
+        Returns
+        -------
+        int
+            RGB tiles in a NumPy file while checking its channel layout.
+
+        Raises
+        ------
+        ValueError
+            {path}: expected [3,H,W] or [T,3,H,W], got {arr.shape} {path}: expected shape
+            [T,3,H,W], got {arr.shape} {path}: expected 3D or 4D array, got {arr.shape}
+        """
         arr = np.load(path, mmap_mode="r", allow_pickle=False)
         if arr.ndim == 3:
             if arr.shape[0] != 3:
@@ -1120,7 +1481,21 @@ def create_background_dataset_h5(
         else:
             raise ValueError(f"{path}: expected 3D or 4D array, got {arr.shape}")
 
-    def _make_meta(path: str, tile_index_in_file: int) -> Dict[str, Any]:
+    def _make_meta(path: str, tile_index_in_file: int) -> dict[str, Any]:
+        """Build source-path and tile-index metadata for one background tile.
+
+        Parameters
+        ----------
+        path : str
+            Filesystem path of the file or directory processed by this helper.
+        tile_index_in_file : int
+            Zero-based index of the tile within its source file.
+
+        Returns
+        -------
+        Dict[str, Any]
+            Result mapping with keys ``full``, ``tiles``, ``sim_kwargs``.
+        """
         full_meta = {
             "src_path": os.path.abspath(path),
             "kind": "background_tile",
@@ -1144,7 +1519,7 @@ def create_background_dataset_h5(
 
     # count total number of tiles quickly
     total_tiles = 0
-    file_tile_counts: List[int] = []
+    file_tile_counts: list[int] = []
     for path in tqdm(npy_files, desc="count tiles", dynamic_ncols=True):
         t = _count_tiles(path)
         file_tile_counts.append(t)
@@ -1239,6 +1614,7 @@ def create_background_dataset_h5(
         buf_meta = []
 
         def _flush_buffers():
+            """Write buffered background tiles and update HDF5 progress metadata."""
             nonlocal out_idx, since_flush, buf_imgs, buf_meta
             if len(buf_imgs) == 0:
                 return
@@ -1266,7 +1642,7 @@ def create_background_dataset_h5(
 
         pbar = tqdm(total=total_tiles, initial=written, desc="export background h5", dynamic_ncols=True)
 
-        for path, n_tiles in zip(npy_files, file_tile_counts):
+        for path, n_tiles in zip(npy_files, file_tile_counts, strict=False):
             if stop["flag"]:
                 break
 
