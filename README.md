@@ -540,5 +540,3 @@ s3_table, s3_audit, s3_qa = run_s3(StatsSettings(results_dir="./results", bootst
 ```
 
 Supplementary Table S2 (FCXM acquisition panels) is maintained separately from center-specific panel metadata. It is not created by a script in this collection.
-
-
