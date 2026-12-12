@@ -1,9 +1,9 @@
+"""Store and retrieve plate layouts."""
 from __future__ import annotations
 
 import json
 import os
 import uuid
-from typing import Optional
 
 from ..structs import ParsedPlateLayout, dc_to_dict, parsed_plate_from_dict
 
@@ -11,13 +11,15 @@ from ..structs import ParsedPlateLayout, dc_to_dict, parsed_plate_from_dict
 class LayoutRepo:
     """File-based repository for parsed plate layouts.
 
-    Layouts are stored as JSON files under ``root``. Each layout is saved by
-    ``upload_id`` and indexed by SHA-256 checksum through a small link file.
-
     Parameters
     ----------
     root : str
         Directory used to store layout JSON files and SHA link files.
+
+    Notes
+    -----
+    Layouts are stored as JSON files under ``root``. Each layout is saved by
+    ``upload_id`` and indexed by SHA-256 checksum through a small link file.
     """
 
     def __init__(self, root: str):
@@ -91,7 +93,7 @@ class LayoutRepo:
 
         return layout.upload_id
 
-    def get_by_id(self, upload_id: str) -> Optional[ParsedPlateLayout]:
+    def get_by_id(self, upload_id: str) -> ParsedPlateLayout | None:
         """Load a parsed plate layout by upload ID.
 
         Parameters
@@ -110,12 +112,12 @@ class LayoutRepo:
         if not os.path.exists(p):
             return None
 
-        with open(p, "r", encoding="utf-8") as f:
+        with open(p, encoding="utf-8") as f:
             data = json.load(f)
 
         return parsed_plate_from_dict(data)
 
-    def find_by_sha(self, sha256: str) -> Optional[ParsedPlateLayout]:
+    def find_by_sha(self, sha256: str) -> ParsedPlateLayout | None:
         """Load a parsed plate layout by SHA-256 checksum.
 
         Parameters
@@ -133,7 +135,7 @@ class LayoutRepo:
         if not os.path.exists(link):
             return None
 
-        with open(link, "r", encoding="utf-8") as f:
+        with open(link, encoding="utf-8") as f:
             upload_id = f.read().strip()
 
         return self.get_by_id(upload_id)

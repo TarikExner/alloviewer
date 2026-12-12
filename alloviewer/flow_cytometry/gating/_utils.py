@@ -1,11 +1,26 @@
+"""Provide shared sampling, robust statistics and transformation helpers for gating."""
+from typing import Any
+
 import numpy as np
 from sklearn.mixture import GaussianMixture
 
-from typing import Optional, Tuple, Any
-from .config import GatingConfig
 from ..sample import FCSFile
+from .config import GatingConfig
+
 
 def fcs_display_name(fcs: FCSFile) -> str:
+    """Choose the original FCS filename, file path, or a fallback name.
+
+    Parameters
+    ----------
+    fcs : FCSFile
+        Loaded FCSFile or compatible event and channel container.
+
+    Returns
+    -------
+    str
+        The original FCS filename, file path, or a fallback name.
+    """
     return str(
         getattr(fcs, "original_filename", None)
         or getattr(fcs, "path", None)
@@ -13,6 +28,18 @@ def fcs_display_name(fcs: FCSFile) -> str:
     )
 
 def freeze_mapping(x: Any) -> Any:
+    """Recursively turn mappings and sequences into tuples for cache keys.
+
+    Parameters
+    ----------
+    x : Any
+        Mapping or nested value to convert to immutable containers.
+
+    Returns
+    -------
+    Any
+        Nested cache key with sorted mapping entries and tuple-valued sequences.
+    """
     if isinstance(x, dict):
         return tuple(sorted((k, freeze_mapping(v)) for k, v in x.items()))
     if isinstance(x, list):
@@ -23,16 +50,58 @@ def freeze_mapping(x: Any) -> Any:
 
 
 def log1p_nonneg(x: np.ndarray) -> np.ndarray:
+    """Clip negative values to zero and return float32 log1p values.
+
+    Parameters
+    ----------
+    x : numpy.ndarray
+        Numeric observations used to compute the statistic or transformation.
+
+    Returns
+    -------
+    numpy.ndarray
+        Natural logarithm of one plus each nonnegative clipped value, as float32.
+    """
     return np.log1p(np.clip(x, 0.0, None)).astype(np.float32, copy=False)
 
 
 def subsample(x: np.ndarray, k: int, rng: np.random.Generator) -> np.ndarray:
+    """Return sampled row indices without replacement, or all row indices.
+
+    Parameters
+    ----------
+    x : numpy.ndarray
+        Numeric observations used to compute the statistic or transformation.
+    k : int
+        Requested number of sampled rows.
+    rng : np.random.Generator
+        NumPy random-number generator used for sampling.
+
+    Returns
+    -------
+    numpy.ndarray
+        One-dimensional row indices; k <= 0 or k >= the row count returns all indices.
+    """
     if k <= 0 or x.shape[0] <= k:
         return np.arange(x.shape[0])
     return rng.choice(x.shape[0], size=k, replace=False)
 
 
-def fit_1d_gmm2(x: np.ndarray, rs: int) -> Optional[Tuple[GaussianMixture, np.ndarray]]:
+def fit_1d_gmm2(x: np.ndarray, rs: int) -> tuple[GaussianMixture, np.ndarray] | None:
+    """Fit a two-component mixture to at least fifty finite values.
+
+    Parameters
+    ----------
+    x : numpy.ndarray
+        Numeric observations used to compute the statistic or transformation.
+    rs : int
+        Random seed for the Gaussian-mixture fit.
+
+    Returns
+    -------
+    Optional[Tuple[GaussianMixture, numpy.ndarray]]
+        Fitted mixture and component order, or None for insufficient data.
+    """
     x = np.asarray(x, dtype=np.float32)
     x = x[np.isfinite(x)]
     if x.size < 50:
@@ -44,10 +113,42 @@ def fit_1d_gmm2(x: np.ndarray, rs: int) -> Optional[Tuple[GaussianMixture, np.nd
     return g, order
 
 def mad(x: np.ndarray) -> float:
+    """Calculate the median absolute deviation from the median.
+
+    Parameters
+    ----------
+    x : numpy.ndarray
+        Numeric observations used to compute the statistic or transformation.
+
+    Returns
+    -------
+    float
+        The median absolute deviation from the median.
+    """
     med = np.median(x)
     return float(np.median(np.abs(x - med)))
 
 def robust_zscore(cfg: GatingConfig, X: np.ndarray) -> np.ndarray:
+    """Scale each feature by its median and MAD and apply configured clipping.
+
+    Parameters
+    ----------
+    cfg : GatingConfig
+        Object exposing z_eps and z_clip directly. The current GatingConfig stores these in
+        feature_scaling; pass that subconfiguration when calling this helper.
+    X : numpy.ndarray
+        Numeric array with shape (n_events, n_features).
+
+    Returns
+    -------
+    numpy.ndarray
+        Feature values centered on their medians and scaled by median absolute
+        deviations.
+
+    Notes
+    -----
+    Uses (X - median) / MAD without a normal-consistency factor.
+    """
     X = X.astype(np.float32, copy=False)
     med_arr = np.median(X, axis=0)
     mad_arr = np.array([
@@ -62,6 +163,20 @@ def robust_zscore(cfg: GatingConfig, X: np.ndarray) -> np.ndarray:
     return Z.astype(np.float32, copy=False)
 
 def thr_from_cluster_meds(cfg: GatingConfig, v: np.ndarray) -> float:
+    """Estimate a threshold between two mixture means, with a robust fallback.
+
+    Parameters
+    ----------
+    cfg : GatingConfig
+        Configuration object controlling this component.
+    v : numpy.ndarray
+        One-dimensional finite-value vector used to estimate a threshold.
+
+    Returns
+    -------
+    float
+        A threshold between two mixture means, with a robust fallback.
+    """
     v = v[np.isfinite(v)]
     if v.size < 4:
         return float(np.median(v)) if v.size else 0.0

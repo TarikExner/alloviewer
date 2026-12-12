@@ -1,3 +1,4 @@
+"""Resolve job images and prepare resized previews for the thumbnail route."""
 from __future__ import annotations
 
 import logging
@@ -22,7 +23,6 @@ from app.services.job_paths import (
 )
 from app.services.job_registry import require_job_type
 
-
 logger = logging.getLogger(__name__)
 
 router = APIRouter(
@@ -36,6 +36,23 @@ ImageSource = Literal["opencv", "tifffile"]
 def _require_image_job(
     job_id: str,
 ) -> dict[str, Any]:
+    """Require an existing PRA or crossmatch job and map lookup errors to HTTP errors.
+
+    Parameters
+    ----------
+    job_id : str
+        UUID string identifying the job within the configured data directory.
+
+    Returns
+    -------
+    dict[str, Any]
+        Metadata for an existing PRA or crossmatch job.
+
+    Raises
+    ------
+    HTTPException
+        HTTP 404 for a missing job or 409 for an incompatible job type.
+    """
     try:
         return require_job_type(
             job_id,
@@ -58,6 +75,26 @@ def _resolve_source_image(
     job_id: str,
     image_path: str,
 ) -> Path:
+    """Resolve an uploaded image within the job's image upload folder.
+
+    Parameters
+    ----------
+    job_id : str
+        UUID string identifying the job within the configured data directory.
+    image_path : str
+        Image path relative to the job root.
+
+    Returns
+    -------
+    Path
+        Verified source file inside this job's upload directory.
+
+    Raises
+    ------
+    HTTPException
+        HTTP 400 for an invalid path, 404 for a missing file or 415 for an unsupported
+        image type.
+    """
     paths = get_job_paths(job_id)
 
     try:
@@ -101,8 +138,22 @@ def _resolve_source_image(
 def _read_image(
     path: Path,
 ) -> tuple[np.ndarray, ImageSource]:
-    """
-    Read an image using OpenCV first and tifffile as a TIFF fallback.
+    """Read an image using OpenCV first and tifffile as a TIFF fallback.
+
+    Parameters
+    ----------
+    path : Path
+        Filesystem path of the file or directory processed by this helper.
+
+    Returns
+    -------
+    tuple[numpy.ndarray, ImageSource]
+        An image using OpenCV first and tifffile as a TIFF fallback.
+
+    Raises
+    ------
+    ValueError
+        Could not decode image: {path.name} Decoded image is empty: {path.name}
     """
     image = cv2.imread(
         str(path),
@@ -134,8 +185,22 @@ def _read_image(
 def _prepare_dimensions(
     image: np.ndarray,
 ) -> np.ndarray:
-    """
-    Convert common TIFF layouts to H×W or H×W×C.
+    """Convert common TIFF layouts to H×W or H×W×C.
+
+    Parameters
+    ----------
+    image : numpy.ndarray
+        Input image array; channel order and normalization follow the calling pipeline.
+
+    Returns
+    -------
+    numpy.ndarray
+        Array with spatial axes first and any channel dimension last.
+
+    Raises
+    ------
+    ValueError
+        Unsupported image shape: {array.shape}
     """
     array = np.asarray(image)
     array = np.squeeze(array)
@@ -171,8 +236,17 @@ def _prepare_dimensions(
 def _to_uint8(
     image: np.ndarray,
 ) -> np.ndarray:
-    """
-    Convert integer or floating-point microscopy data to displayable uint8.
+    """Convert integer or floating-point microscopy data to displayable uint8.
+
+    Parameters
+    ----------
+    image : numpy.ndarray
+        Input image array; channel order and normalization follow the calling pipeline.
+
+    Returns
+    -------
+    numpy.ndarray
+        Display pixels in the range 0–255.
     """
     array = np.asarray(image)
 
@@ -253,8 +327,19 @@ def _to_opencv_color(
     image: np.ndarray,
     source: ImageSource,
 ) -> np.ndarray:
-    """
-    Convert color images to the BGR representation expected by OpenCV.
+    """Convert color images to the BGR representation expected by OpenCV.
+
+    Parameters
+    ----------
+    image : numpy.ndarray
+        Input image array; channel order and normalization follow the calling pipeline.
+    source : ImageSource
+        Reader identifier indicating whether the image came from cv2 or tifffile.
+
+    Returns
+    -------
+    numpy.ndarray
+        Grayscale or BGR pixels for OpenCV image output.
     """
     if image.ndim == 2:
         return image
@@ -292,6 +377,24 @@ def _to_opencv_color(
 def _resize_thumbnail(
     image: np.ndarray,
 ) -> np.ndarray:
+    """Shrink an image to the configured longest side while preserving aspect ratio.
+
+    Parameters
+    ----------
+    image : numpy.ndarray
+        Input image array; channel order and normalization follow the calling pipeline.
+
+    Returns
+    -------
+    numpy.ndarray
+        Image within the thumbnail size limit. Smaller inputs keep their original
+        dimensions.
+
+    Raises
+    ------
+    ValueError
+        Image has invalid dimensions.
+    """
     height, width = image.shape[:2]
 
     if height <= 0 or width <= 0:
@@ -336,6 +439,25 @@ def _thumbnail_path(
     job_id: str,
     source: Path,
 ) -> Path:
+    """Build a JPEG cache path matching the uploaded image's relative folders.
+
+    Parameters
+    ----------
+    job_id : str
+        UUID string identifying the job within the configured data directory.
+    source : Path
+        Source file path read by this operation.
+
+    Returns
+    -------
+    Path
+        A JPEG cache path matching the uploaded image's relative folders.
+
+    Raises
+    ------
+    RuntimeError
+        Resolved source image is outside the job image directory.
+    """
     paths = get_job_paths(
         job_id,
         create=True,
@@ -368,6 +490,20 @@ def _thumbnail_is_current(
     source: Path,
     thumbnail: Path,
 ) -> bool:
+    """Check whether a cached thumbnail is at least as new as its source.
+
+    Parameters
+    ----------
+    source : Path
+        Source file path read by this operation.
+    thumbnail : Path
+        Path to the cached thumbnail JPEG.
+
+    Returns
+    -------
+    bool
+        True when a cached thumbnail is at least as new as its source; False otherwise.
+    """
     if not thumbnail.exists():
         return False
 
@@ -388,6 +524,20 @@ def _write_thumbnail(
     source: Path,
     destination: Path,
 ) -> None:
+    """Read an image, convert it for display, and atomically save a JPEG thumbnail.
+
+    Parameters
+    ----------
+    source : Path
+        Source file path read by this operation.
+    destination : Path
+        Output file path.
+
+    Raises
+    ------
+    ValueError
+        Could not encode thumbnail for {source.name}.
+    """
     image, image_source = _read_image(
         source
     )
@@ -444,6 +594,25 @@ async def get_thumbnail(
     job_id: str,
     image_path: str,
 ):
+    """Serve a cached JPEG thumbnail, rebuilding it when absent or older than its source.
+
+    Parameters
+    ----------
+    job_id : str
+        UUID string identifying the job within the configured data directory.
+    image_path : str
+        Image path relative to the job root.
+
+    Returns
+    -------
+    FileResponse
+        JPEG thumbnail with a private one-hour cache header.
+
+    Raises
+    ------
+    HTTPException
+        HTTP 500 if thumbnail generation fails.
+    """
     _require_image_job(job_id)
 
     source = _resolve_source_image(

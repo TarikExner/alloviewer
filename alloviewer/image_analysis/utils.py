@@ -1,5 +1,7 @@
+"""Assemble plates, convert positive fractions to scores and combine well calls."""
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any
 
 import numpy as np
 import torch
@@ -8,9 +10,8 @@ from scipy import ndimage as ndi
 from skimage import feature, measure, morphology
 from skimage.segmentation import find_boundaries
 
-from .structs import Plate, PlateLayout, WellImage, WellResult
 from ..dev.segmentation import UNET_MEAN, UNET_STD
-
+from .structs import Plate, PlateLayout, WellImage, WellResult
 
 PRA_GENERIC_LAYOUT = PlateLayout(
     wells={
@@ -50,9 +51,9 @@ PRA_GENERIC_IMAGE_ORDER = [
 
 def create_plate(
     layout: PlateLayout,
-    images: List[np.ndarray],
-    image_order: List[str],
-    image_paths: List[str],
+    images: list[np.ndarray],
+    image_order: list[str],
+    image_paths: list[str],
 ) -> Plate:
     """Create a plate object from images and a well layout.
 
@@ -168,7 +169,7 @@ def _safe_float(x: Any, default: float = np.nan) -> float:
         return default
 
 
-def _mean_or_nan(xs: List[float]) -> float:
+def _mean_or_nan(xs: list[float]) -> float:
     """Return the mean of finite values or NaN.
 
     Parameters
@@ -185,7 +186,7 @@ def _mean_or_nan(xs: List[float]) -> float:
     return float(np.mean(xs)) if xs else float("nan")
 
 
-def _median_or_nan(xs: List[float]) -> float:
+def _median_or_nan(xs: list[float]) -> float:
     """Return the median of finite values or NaN.
 
     Parameters
@@ -202,7 +203,7 @@ def _median_or_nan(xs: List[float]) -> float:
     return float(np.median(xs)) if xs else float("nan")
 
 
-def _sd_or_nan(xs: List[float]) -> float:
+def _sd_or_nan(xs: list[float]) -> float:
     """Return the sample standard deviation of finite values or NaN.
 
     Parameters
@@ -220,7 +221,7 @@ def _sd_or_nan(xs: List[float]) -> float:
     return float(np.std(xs, ddof=1)) if len(xs) > 1 else float("nan")
 
 
-def _range_or_nan(xs: List[float]) -> float:
+def _range_or_nan(xs: list[float]) -> float:
     """Return the range of finite values or NaN.
 
     Parameters
@@ -238,7 +239,7 @@ def _range_or_nan(xs: List[float]) -> float:
     return float(max(xs) - min(xs)) if xs else float("nan")
 
 
-def _roi_label_counts(wr: WellResult) -> Dict[str, int]:
+def _roi_label_counts(wr: WellResult) -> dict[str, int]:
     """Count positive, negative, and uncertain ROIs.
 
     Parameters
@@ -293,7 +294,22 @@ def is_borderline_value(
     borderline_low: float,
     borderline_high: float,
 ) -> bool:
-    """Return whether a measured corrected fraction is in the review band."""
+    """Return whether a measured corrected fraction is in the review band.
+
+    Parameters
+    ----------
+    value : Any
+        Input value to validate, convert, or format as specified by this helper.
+    borderline_low : float
+        Lower bound of the borderline positive-percentage interval.
+    borderline_high : float
+        Upper bound of the borderline positive-percentage interval.
+
+    Returns
+    -------
+    bool
+        Whether a measured corrected fraction is in the review band.
+    """
     measured = _safe_float(value)
 
     return (
@@ -303,7 +319,21 @@ def is_borderline_value(
 
 
 def binary_call_from_value(value: Any, *, positive_cutoff: float) -> str:
-    """Classify a measured fraction by the positivity cutoff."""
+    """Classify a measured fraction by the positivity cutoff.
+
+    Parameters
+    ----------
+    value : Any
+        Input value to validate, convert, or format as specified by this helper.
+    positive_cutoff : float
+        Positive-percentage threshold used to assign a positive call.
+
+    Returns
+    -------
+    str
+        Positive or negative call based on the cutoff, or not_available for a missing
+        measurement.
+    """
     measured = _safe_float(value)
 
     if np.isnan(measured):
@@ -313,22 +343,52 @@ def binary_call_from_value(value: Any, *, positive_cutoff: float) -> str:
 
 
 def build_pra_result(
-    sample_ids: List[str],
-    sample_corr: List[float],
+    sample_ids: list[str],
+    sample_corr: list[float],
     positive_cutoff: float,
-    config: Dict[str, Any],
-    effective_calls: Dict[str, str] | None = None,
+    config: dict[str, Any],
+    effective_calls: dict[str, str] | None = None,
     manual_override_wells: set[str] | None = None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Build a PRA assay result summary.
 
+    Parameters
+    ----------
+    sample_ids : List[str]
+        Ordered identifiers of sample wells included in the aggregate result.
+    sample_corr : List[float]
+        Control-corrected positive percentages aligned with sample_ids.
+    positive_cutoff : float
+        Positive-percentage threshold used to assign a positive call.
+    config : Dict[str, Any]
+        Assay summary configuration containing positivity and borderline thresholds.
+    effective_calls : Dict[str, str] | None
+        Optional mapping of well IDs to explicit positive or negative calls. Default is
+        ``None``.
+    manual_override_wells : set[str] | None
+        Identifiers of wells whose positive or negative call was assigned manually. Default
+        is ``None``.
+
+    Returns
+    -------
+    Dict[str, Any]
+        Result mapping with keys ``pra_percent``, ``positive_panel_wells``,
+        ``valid_panel_wells``, ``mean_corrected_frac_pos``, ``median_corrected_frac_pos``,
+        ``max_corrected_frac_pos``, ``n_weak_positive``, ``n_moderate_positive``,
+        ``n_strong_positive``, ``positive_wells``, ``effective_positive_wells``,
+        ``effective_negative_wells``, ``borderline_panel_wells``, ``borderline_wells``,
+        ``positive_borderline_wells``, ``negative_borderline_wells``,
+        ``manual_override_applied``, ``manual_override_count``, ``manual_override_wells``.
+
+    Notes
+    -----
     Positive/negative classification follows the configured positivity cutoff.
     The borderline band is retained as a separate measurement-derived flag so
     a well can be reported as, for example, "positive, borderline".
     """
     valid = [
         (wid, val)
-        for wid, val in zip(sample_ids, sample_corr)
+        for wid, val in zip(sample_ids, sample_corr, strict=False)
         if not np.isnan(val)
     ]
     normalized_calls = {
@@ -343,6 +403,21 @@ def build_pra_result(
     borderline_high = float(config["borderline_high"])
 
     def effective_call(well_id: str, value: float) -> str:
+        """Resolve an explicit PRA well call or compare its value with the cutoff.
+
+        Parameters
+        ----------
+        well_id : str
+            Plate well identifier, such as ``A1``.
+        value : float
+            Input value to validate, convert, or format as specified by this helper.
+
+        Returns
+        -------
+        str
+            Explicit well call when available, otherwise the call derived from the
+            measured fraction.
+        """
         call = normalized_calls.get(str(well_id).upper())
 
         if call in {"positive", "negative"}:
@@ -429,9 +504,26 @@ def automated_well_call(
     *,
     assay_type: str,
     pra_positive_cutoff: float,
-    config: Dict[str, Any],
+    config: dict[str, Any],
 ) -> str:
-    """Return the binary automated call for one measured well."""
+    """Return the binary automated call for one measured well.
+
+    Parameters
+    ----------
+    value : Any
+        Input value to validate, convert, or format as specified by this helper.
+    assay_type : str
+        Assay selector used to choose PRA or crossmatch summary rules.
+    pra_positive_cutoff : float
+        Positive-percentage threshold applied to PRA sample wells.
+    config : Dict[str, Any]
+        Assay summary configuration containing positivity and borderline thresholds.
+
+    Returns
+    -------
+    str
+        The binary automated call for one measured well.
+    """
     positive_cutoff = (
         float(pra_positive_cutoff)
         if str(assay_type).lower() == "pra"
@@ -442,13 +534,30 @@ def automated_well_call(
 
 
 def _aggregate_effective_calls(
-    calls: List[str],
+    calls: list[str],
     *,
-    tie_break_calls: List[str] | None,
+    tie_break_calls: list[str] | None,
     fallback_value: float,
     positive_cutoff: float,
 ) -> str:
-    """Aggregate binary well calls without returning a review-only class."""
+    """Aggregate binary well calls without returning a review-only class.
+
+    Parameters
+    ----------
+    calls : List[str]
+        Effective positive or negative calls to aggregate.
+    tie_break_calls : List[str] | None
+        Secondary call sequence consulted when the primary calls are tied.
+    fallback_value : float
+        Numeric value used to determine the call when no usable call sequence is available.
+    positive_cutoff : float
+        Positive-percentage threshold used to assign a positive call.
+
+    Returns
+    -------
+    str
+        Combined binary call or the call derived from the fallback measurement.
+    """
     positive_count = sum(call == "positive" for call in calls)
     negative_count = sum(call == "negative" for call in calls)
 
@@ -475,18 +584,54 @@ def _aggregate_effective_calls(
 
 
 def build_crossmatch_result(
-    sample_ids: List[str],
-    sample_raw: List[float],
-    sample_corr: List[float],
+    sample_ids: list[str],
+    sample_raw: list[float],
+    sample_corr: list[float],
     positive_cutoff: float,
     borderline_low: float,
     borderline_high: float,
     max_replicate_range: float,
-    effective_calls: Dict[str, str] | None = None,
+    effective_calls: dict[str, str] | None = None,
     manual_override_wells: set[str] | None = None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Build a binary crossmatch result with separate borderline flags.
 
+    Parameters
+    ----------
+    sample_ids : List[str]
+        Ordered identifiers of sample wells included in the aggregate result.
+    sample_raw : List[float]
+        Uncorrected sample positive percentages aligned with the sample wells.
+    sample_corr : List[float]
+        Control-corrected positive percentages aligned with sample_ids.
+    positive_cutoff : float
+        Positive-percentage threshold used to assign a positive call.
+    borderline_low : float
+        Lower bound of the borderline positive-percentage interval.
+    borderline_high : float
+        Upper bound of the borderline positive-percentage interval.
+    max_replicate_range : float
+        Largest acceptable range across control replicates in percentage points.
+    effective_calls : Dict[str, str] | None
+        Optional mapping of well IDs to explicit positive or negative calls. Default is
+        ``None``.
+    manual_override_wells : set[str] | None
+        Identifiers of wells whose positive or negative call was assigned manually. Default
+        is ``None``.
+
+    Returns
+    -------
+    Dict[str, Any]
+        Result mapping with keys ``final_call``, ``final_borderline``,
+        ``final_call_source``, ``sample_corrected_frac_pos``, ``sample_raw_frac_pos``,
+        ``margin_from_cutoff``, ``replicate_sd``, ``replicate_range``,
+        ``replicate_discordant``, ``requires_review``, ``sample_wells``,
+        ``effective_positive_wells``, ``effective_negative_wells``, ``borderline_wells``,
+        ``effective_borderline_wells``, ``manual_override_applied``,
+        ``manual_override_count``, ``manual_override_wells``.
+
+    Notes
+    -----
     A user declaration replaces the automated call for that well. When at least
     one declaration is active, the final result is recalculated from all effective
     replicate calls. The majority is used; ties are resolved first by the manual
@@ -512,10 +657,10 @@ def build_crossmatch_result(
         str(well_id).upper()
         for well_id in (manual_override_wells or set())
     }
-    calls_by_well: Dict[str, str] = {}
-    borderline_wells: List[str] = []
+    calls_by_well: dict[str, str] = {}
+    borderline_wells: list[str] = []
 
-    for well_id, corrected_value in zip(sample_ids, sample_corr):
+    for well_id, corrected_value in zip(sample_ids, sample_corr, strict=False):
         normalized_well_id = str(well_id).upper()
         call = normalized_calls.get(normalized_well_id)
 
@@ -604,6 +749,18 @@ def build_crossmatch_result(
 
 
 def _well_column(well_id: str) -> int | None:
+    """Read the trailing integer column from a well ID, or return None.
+
+    Parameters
+    ----------
+    well_id : str
+        Plate well identifier, such as ``A1``.
+
+    Returns
+    -------
+    int | None
+        The trailing integer column from a well ID, or return None.
+    """
     digits = ""
 
     for character in reversed(str(well_id)):
@@ -618,13 +775,31 @@ def _well_column(well_id: str) -> int | None:
 
 
 def _normalize_crossmatch_column_modes(
-    column_modes: Dict[int, str] | None,
-) -> Dict[int, str]:
+    column_modes: dict[int, str] | None,
+) -> dict[int, str]:
+    """Normalize and validate column numbers and crossmatch cell labels.
+
+    Parameters
+    ----------
+    column_modes : Dict[int, str] | None
+        Mapping from one-based column numbers to ``T``, ``B``, ``T/B``, or ``empty``.
+
+    Returns
+    -------
+    Dict[int, str]
+        Validated cell labels by column number.
+
+    Raises
+    ------
+    ValueError
+        Crossmatch column index must be between 1 and 10: {column} Unsupported crossmatch
+        cell mode for column {column}: {mode}
+    """
     if not column_modes:
         return {}
 
     allowed = {"T", "B", "T/B", "empty"}
-    normalized: Dict[int, str] = {}
+    normalized: dict[int, str] = {}
 
     for raw_column, raw_mode in column_modes.items():
         column = int(raw_column)
@@ -647,13 +822,38 @@ def _normalize_crossmatch_column_modes(
 
 def _build_run_validity_summary(
     *,
-    pc_ids: List[str],
-    nc_ids: List[str],
+    pc_ids: list[str],
+    nc_ids: list[str],
     raw_frac: Callable[[str], float],
     min_dynamic_range: float,
     max_replicate_range: float,
-    qc_warnings: List[str] | None = None,
-) -> Dict[str, Any]:
+    qc_warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    """Summarize raw control separation, replicate spread, and QC warnings.
+
+    Parameters
+    ----------
+    pc_ids : List[str]
+        Well IDs assigned to positive controls.
+    nc_ids : List[str]
+        Well IDs assigned to negative controls.
+    raw_frac : Callable[[str], float]
+        Callable returning a raw positive-cell percentage for a well ID.
+    min_dynamic_range : float
+        Minimum acceptable positive-minus-negative control separation in percentage points.
+    max_replicate_range : float
+        Largest acceptable range across control replicates in percentage points.
+    qc_warnings : List[str] | None
+        QC warning strings to include in the run summary. Default is ``None``.
+
+    Returns
+    -------
+    Dict[str, Any]
+        Result mapping with keys ``status``, ``pc_mean_raw``, ``nc_mean_raw``,
+        ``dynamic_range``, ``pc_replicate_range``, ``nc_replicate_range``,
+        ``n_positive_controls``, ``n_negative_controls``, ``positive_control_wells``,
+        ``negative_control_wells``, ``control_warnings``.
+    """
     pc_raw = [raw_frac(well_id) for well_id in pc_ids]
     nc_raw = [raw_frac(well_id) for well_id in nc_ids]
     pc_mean = _mean_or_nan(pc_raw)
@@ -665,7 +865,7 @@ def _build_run_validity_summary(
     )
     pc_range = _range_or_nan(pc_raw)
     nc_range = _range_or_nan(nc_raw)
-    control_warnings: List[str] = []
+    control_warnings: list[str] = []
 
     if not pc_ids:
         control_warnings.append("No positive control wells.")
@@ -700,16 +900,45 @@ def _build_run_validity_summary(
 
 
 def build_cdc_summary(
-    per_well: Dict[str, WellResult],
+    per_well: dict[str, WellResult],
     plate: Plate,
-    config: Dict[str, Any],
+    config: dict[str, Any],
     assay_type: str = "pra",
-    column_modes: Dict[int, str] | None = None,
-    effective_calls: Dict[str, str] | None = None,
+    column_modes: dict[int, str] | None = None,
+    effective_calls: dict[str, str] | None = None,
     manual_override_wells: set[str] | None = None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Build CDC run validity, assay-result, and QC summaries.
 
+    Parameters
+    ----------
+    per_well : Dict[str, WellResult]
+        Mapping of well IDs to ROI measurements and well results.
+    plate : Plate
+        Plate object containing well results and layout metadata.
+    config : Dict[str, Any]
+        Assay summary configuration containing positivity and borderline thresholds.
+    assay_type : str
+        Assay selector used to choose PRA or crossmatch summary rules. Default is ``'pra'``.
+    column_modes : Dict[int, str] | None
+        Mapping from one-based column numbers to ``T``, ``B``, ``T/B``, or ``empty``.
+        Default is ``None``.
+    effective_calls : Dict[str, str] | None
+        Optional mapping of well IDs to explicit positive or negative calls. Default is
+        ``None``.
+    manual_override_wells : set[str] | None
+        Identifiers of wells whose positive or negative call was assigned manually. Default
+        is ``None``.
+
+    Returns
+    -------
+    Dict[str, Any]
+        Result mapping with keys ``assay_type``, ``run_validity``, ``assay_result``, ``qc``,
+        ``column_modes``, ``manual_override_applied``, ``manual_override_count``,
+        ``manual_override_wells``.
+
+    Notes
+    -----
     For crossmatch assays, ``column_modes`` groups sample wells into T-cell,
     B-cell, and combined T/B-cell result summaries while retaining the overall
     crossmatch result for compatibility and auditing.
@@ -727,6 +956,18 @@ def build_cdc_summary(
     sample_ids = [well.well_id for well in plate.get("sample")]
 
     def raw_frac(well_id: str) -> float:
+        """Read a well's raw positive percentage from the enclosing result mapping.
+
+        Parameters
+        ----------
+        well_id : str
+            Plate well identifier, such as ``A1``.
+
+        Returns
+        -------
+        float
+            A well's raw positive percentage from the enclosing result mapping.
+        """
         return (
             frac_pos_raw(per_well[well_id])
             if well_id in per_well
@@ -734,6 +975,18 @@ def build_cdc_summary(
         )
 
     def corr_frac(well_id: str) -> float:
+        """Read a well's corrected positive percentage from the enclosing result mapping.
+
+        Parameters
+        ----------
+        well_id : str
+            Plate well identifier, such as ``A1``.
+
+        Returns
+        -------
+        float
+            A well's corrected positive percentage from the enclosing result mapping.
+        """
         if well_id not in per_well:
             return float("nan")
 
@@ -743,8 +996,8 @@ def build_cdc_summary(
     sample_corr = [corr_frac(well_id) for well_id in sample_ids]
 
     all_ids = list(per_well.keys())
-    low_roi_wells: List[str] = []
-    high_uncertain_wells: List[str] = []
+    low_roi_wells: list[str] = []
+    high_uncertain_wells: list[str] = []
 
     for well_id, well_result in per_well.items():
         counts = _roi_label_counts(well_result)
@@ -759,7 +1012,7 @@ def build_cdc_summary(
         ):
             high_uncertain_wells.append(well_id)
 
-    qc_warnings: List[str] = []
+    qc_warnings: list[str] = []
 
     if low_roi_wells:
         qc_warnings.append(f"{len(low_roi_wells)} well(s) have low ROI count.")
@@ -807,7 +1060,7 @@ def build_cdc_summary(
             manual_override_wells=manual_override_wells,
         )
 
-        by_cell_mode: Dict[str, Dict[str, Any]] = {}
+        by_cell_mode: dict[str, dict[str, Any]] = {}
 
         for cell_mode in ("T", "B", "T/B"):
             columns = sorted(
@@ -888,7 +1141,7 @@ def build_cdc_summary(
     }
 
 
-def _roi_label_to_rgb(label: Any) -> Tuple[int, int, int]:
+def _roi_label_to_rgb(label: Any) -> tuple[int, int, int]:
     """Map an ROI label to an RGB color.
 
     Parameters
@@ -913,7 +1166,7 @@ def _roi_label_to_rgb(label: Any) -> Tuple[int, int, int]:
     return (65, 105, 225)
 
 
-def _safe_int(value: Any) -> Optional[int]:
+def _safe_int(value: Any) -> int | None:
     """Convert a value to int with a ``None`` fallback.
 
     Parameters
@@ -1111,7 +1364,7 @@ def to_jsonable(obj: Any) -> Any:
 
 def build_unet_by_mode(
     mode: str,
-    builders: Dict[str, Callable[..., torch.nn.Module]],
+    builders: dict[str, Callable[..., torch.nn.Module]],
 ) -> Callable[..., torch.nn.Module]:
     """Return a UNet builder for a given model size.
 
@@ -1265,7 +1518,7 @@ def iter_sliding_windows(
     width: int,
     tile_size: int,
     overlap: int,
-) -> Iterator[Tuple[int, int, int, int]]:
+) -> Iterator[tuple[int, int, int, int]]:
     """Yield sliding-window coordinates for an image.
 
     Parameters
@@ -1313,7 +1566,7 @@ def tile_image_numpy(
     tile_size: int,
     overlap: int,
     pad_value: float = 0.0,
-) -> Tuple[np.ndarray, Tuple[int, int]]:
+) -> tuple[np.ndarray, tuple[int, int]]:
     """Split a CHW image into fixed-size tiles.
 
     Parameters
@@ -1367,7 +1620,7 @@ def tile_image_numpy(
 
 def reconstruct_from_tiles_probability(
     tiles: np.ndarray,
-    orig_hw: Tuple[int, int],
+    orig_hw: tuple[int, int],
     tile_size: int,
     overlap: int,
 ) -> np.ndarray:
@@ -1429,7 +1682,7 @@ def reconstruct_from_tiles_probability(
     return (acc / acc_w).astype(np.float32)
 
 
-def as_contiguous_f32(x: Optional[np.ndarray]) -> Optional[np.ndarray]:
+def as_contiguous_f32(x: np.ndarray | None) -> np.ndarray | None:
     """Convert an array to contiguous float32.
 
     Parameters
@@ -1455,7 +1708,7 @@ def hysteresis_mask(
     p_cell: np.ndarray,
     low_thr: float,
     high_thr: float,
-    close_selem: Optional[np.ndarray],
+    close_selem: np.ndarray | None,
     min_hole_area: int,
     min_object_area: int,
 ) -> np.ndarray:
@@ -1544,7 +1797,7 @@ def smooth01(x: np.ndarray, sigma: float) -> np.ndarray:
 
 def make_markers(
     mask: np.ndarray,
-    p_center: Optional[np.ndarray],
+    p_center: np.ndarray | None,
     dist_s: np.ndarray,
     use_centers: bool,
     center_seed_method: str,
@@ -1607,9 +1860,28 @@ def add_roi_borders(
     preview: np.ndarray,
     instance_labels: np.ndarray,
 ) -> np.ndarray:
-    """
-    Add a two-pixel black border around every labeled ROI.
+    """Add a two-pixel black border around every labeled ROI.
 
+    Parameters
+    ----------
+    preview : numpy.ndarray
+        Image array on which ROI borders are drawn for display.
+    instance_labels : numpy.ndarray
+        Two-dimensional integer instance map; zero denotes background.
+
+    Returns
+    -------
+    numpy.ndarray
+        Image with black borders around the labeled regions.
+
+    Raises
+    ------
+    ValueError
+        Instance labels and preview have different image dimensions. Unsupported preview
+        shape: {output.shape}
+
+    Notes
+    -----
     Boundaries between touching instances are also marked.
     """
     output = preview.copy()

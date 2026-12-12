@@ -1,15 +1,16 @@
+"""Select lymphocytes from the filtered event population."""
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any
 
 import numpy as np
 from sklearn.mixture import GaussianMixture
 
+from ..fcs_file import FCSFile
+from ..panel import Panel
 from ._utils import fit_1d_gmm2, log1p_nonneg, subsample
 from .config import LymphocyteConfig, TransformConfig
 from .types import LymphResult
-from ..fcs_file import FCSFile
-from ..panel import Panel
 
 
 def gate_lymphocytes(
@@ -21,8 +22,8 @@ def gate_lymphocytes(
     fcs: FCSFile,
     events: np.ndarray,
     mask_qc: np.ndarray,
-    marker_thresholds: Dict[str, float],
-    marker_cofactors: Dict[str, float],
+    marker_thresholds: dict[str, float],
+    marker_cofactors: dict[str, float],
 ) -> LymphResult:
     """Gate lymphocytes using FSC/SSC with marker-informed back-gating.
 
@@ -91,7 +92,7 @@ def gate_lymphocytes(
     rng = np.random.default_rng(int(random_state))
 
     guide = np.zeros(idx_qc.size, dtype=bool)
-    guide_counts: Dict[str, int] = {}
+    guide_counts: dict[str, int] = {}
 
     for mname, ch in (panel.markers or {}).items():
         thr = float(marker_thresholds.get(mname, np.nan))
@@ -108,7 +109,7 @@ def gate_lymphocytes(
         guide |= pos
         guide_counts[mname] = int(pos.sum())
 
-    info: Dict[str, Any] = {
+    info: dict[str, Any] = {
         "skipped": False,
         "guide_total": int(guide.sum()),
         "guide_counts": dict(guide_counts),

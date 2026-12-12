@@ -1,39 +1,37 @@
+"""Prepare image examples, model comparisons and review data for the figures."""
 from __future__ import annotations
 
+import copy
+import glob
+import json
 import os
 import pickle
+import re
+import warnings
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple, Literal, Iterable
-from typing import Mapping, Any, Dict
+from pathlib import Path
+from pathlib import Path as _SupplementPath
+from typing import (
+    Any,
+    Literal,
+)
 
+import cv2
+import h5py
 import numpy as np
 import pandas as pd
-import json
-import h5py
-import cv2
 
-import re
-import glob
+from alloviewer.dev.segmentation.image_simulation import default_scene, simulate_image
+from alloviewer.image_analysis.config import INSTANCE_CONFIG_DICT, UNET_CONFIG
+from alloviewer.image_analysis.io import load_image
+from alloviewer.image_analysis.segmenter import SegmenterUNetInference
 
 from .figure_data_utils import (
     check_for_file,
     config_to_kwargs_image_sim,
-    merge_kwargs_image_sim
+    merge_kwargs_image_sim,
 )
-
-from alloviewer.image_analysis.segmenter import SegmenterUNetInference
-from alloviewer.image_analysis.config import UNET_CONFIG, INSTANCE_CONFIG_DICT
-from alloviewer.image_analysis.io import load_image
-from alloviewer.dev.segmentation.image_simulation import (
-    simulate_image, default_scene
-)
-import copy
-from pathlib import Path as _SupplementPath
-from typing import Any as _SupplementAny
-from pathlib import Path
-from collections import Counter
-import warnings
-
 
 SUPPLEMENT_METHODS = ("UNet", "Cellpose")
 
@@ -54,15 +52,41 @@ def make_simulation_parameter_mosaic(
     seed: int = SIMULATION_SEED,
     same_seed_per_tile: bool = True,
 ) -> tuple[np.ndarray, list[dict[str, Any]]]:
-    """
-    Create a 4 x 4 simulation parameter mosaic.
+    """Create a 4 x 4 simulation parameter mosaic.
 
+    Parameters
+    ----------
+    H : int
+        Image height in pixels. Default is ``SIMULATION_IMAGE_SIZE``.
+    W : int
+        Image width in pixels. Default is ``SIMULATION_IMAGE_SIZE``.
+    crop_size : int
+        Spatial size of each displayed simulation crop, in pixels. Default is
+        ``SIMULATION_TILE_SIZE``.
+    seed : int
+        Random seed for reproducible sampling. Default is ``SIMULATION_SEED``.
+    same_seed_per_tile : bool
+        Whether generated tiles reuse the same random seed. Default is ``True``.
+
+    Returns
+    -------
+    tuple[numpy.ndarray, list[dict[str, Any]]]
+        Tuple containing ``mosaic``, ``tile_info``, in that order.
+
+    Raises
+    ------
+    ValueError
+        This function expects H == W. Use H = W = 4 * crop_size.
+    RuntimeError
+        Expected {n_rows * n_cols} tile specifications, got {len(tile_specs)}. Panel
+        {spec['label']} produced crop shape {crop.shape}, expected {expected_shape}.
+
+    Notes
+    -----
     Each panel is generated from a full simulated image. The crop position
     matches the panel position in the final mosaic, keeping the well ring
     aligned between panels.
 
-    Notes
-    -----
     - Clustering is disabled for all panels.
     - The calibrated diameter model is disabled because several panels
       directly test `cell_diameter`.
@@ -463,8 +487,21 @@ def make_simulation_parameter_mosaic(
 
 
 def _postprocess_to_rgb(img: np.ndarray,
-                        tile_idx: Optional[int]) -> np.ndarray:
-    """Ensure image is HxWx3 uint8 RGB for matplotlib."""
+                        tile_idx: int | None) -> np.ndarray:
+    """Ensure image is HxWx3 uint8 RGB for matplotlib.
+
+    Parameters
+    ----------
+    img : numpy.ndarray
+        Input image array.
+    tile_idx : Optional[int]
+        Tile index within the selected sample.
+
+    Returns
+    -------
+    numpy.ndarray
+        Unsigned eight-bit RGB image with channels last.
+    """
     arr = np.asarray(img)
 
     if arr.ndim == 4:
@@ -497,14 +534,40 @@ def _postprocess_to_rgb(img: np.ndarray,
     return arr
 
 
-def _cv2_resize_rgb(img_rgb_uint8: np.ndarray, size: Tuple[int, int]) -> np.ndarray:
-    """Resize RGB uint8 to (H, W)."""
+def _cv2_resize_rgb(img_rgb_uint8: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    """Resize RGB uint8 to (H, W).
+
+    Parameters
+    ----------
+    img_rgb_uint8 : numpy.ndarray
+        RGB image with uint8 channels in the range 0 to 255.
+    size : Tuple[int, int]
+        Output dimensions as (height, width), in pixels.
+
+    Returns
+    -------
+    numpy.ndarray
+        RGB data at the requested height and width.
+    """
     h, w = size
     return cv2.resize(img_rgb_uint8, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
-def _cv2_resize_mask(arr: np.ndarray, size: Tuple[int, int]) -> np.ndarray:
-    """Resize masks/targets to (H, W) with nearest neighbor."""
+def _cv2_resize_mask(arr: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    """Resize masks/targets to (H, W) with nearest neighbor.
+
+    Parameters
+    ----------
+    arr : numpy.ndarray
+        Image or label array with spatial dimensions first and optional trailing channels.
+    size : Tuple[int, int]
+        Output dimensions as (height, width), in pixels.
+
+    Returns
+    -------
+    numpy.ndarray
+        Mask resampled without interpolating between labels.
+    """
     Ht, Wt = size
     if arr.ndim == 2:
         return cv2.resize(arr, (Wt, Ht), interpolation=cv2.INTER_NEAREST)
@@ -532,17 +595,49 @@ def _cv2_resize_mask(arr: np.ndarray, size: Tuple[int, int]) -> np.ndarray:
 def fetch_item(
     h5_path: str,
     index: int,
-    tile_idx: Optional[int],
+    tile_idx: int | None,
     *,
     image_key: str = "imgs",
-    target_key: Optional[str] = "tgts",     # set None to skip targets
-    resize_to: Optional[Tuple[int, int]] = None,          # (H, W) for image
-    target_resize_to: Optional[Tuple[int, int]] = None,   # (H, W) for targets; defaults to image size
+    target_key: str | None = "tgts",     # set None to skip targets
+    resize_to: tuple[int, int] | None = None,          # (H, W) for image
+    target_resize_to: tuple[int, int] | None = None,   # (H, W) for targets; defaults to image size
     return_channel_last: bool = True,       # targets -> (H,W,C) if True else (C,H,W)
-) -> tuple[np.ndarray, Optional[np.ndarray]]:
-    """
-    Core loader: returns (rgb, tgts_or_none).
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Core loader: returns (rgb, tgts_or_none).
     Expects targets with shape (1,4,H,W) at target_key if present.
+
+    Parameters
+    ----------
+    h5_path : str
+        Path to the simulated-image HDF5 dataset.
+    index : int
+        Zero-based position of the item to read or process.
+    tile_idx : Optional[int]
+        Tile index within the selected sample.
+    image_key : str
+        HDF5 dataset key containing source images. Default is ``'imgs'``.
+    target_key : Optional[str]
+        HDF5 dataset key containing target masks or labels. Default is ``'tgts'``.
+    resize_to : Optional[Tuple[int, int]]
+        Optional output image size used by the resize operation. Default is ``None``.
+    target_resize_to : Optional[Tuple[int, int]]
+        Optional output spatial size for target masks. Default is ``None``.
+    return_channel_last : bool
+        Whether returned image arrays place the channel dimension last. Default is ``True``.
+
+    Returns
+    -------
+    tuple[numpy.ndarray, Optional[numpy.ndarray]]
+        Tuple containing ``rgb``, ``tgts_out``, in that order.
+
+    Raises
+    ------
+    FileNotFoundError
+        HDF5 not found: {h5_path}
+    IndexError
+        Index {index} out of range for dataset length {n}.
+    KeyError
+        Targets key '{target_key}' not found in file.
     """
     if not os.path.exists(h5_path):
         raise FileNotFoundError(f"HDF5 not found: {h5_path}")
@@ -561,7 +656,7 @@ def fetch_item(
             rgb = _cv2_resize_rgb(rgb, resize_to)
 
         # targets (optional)
-        tgts_out: Optional[np.ndarray] = None
+        tgts_out: np.ndarray | None = None
         if target_key is not None:
             if target_key not in h5:
                 raise KeyError(f"Targets key '{target_key}' not found in file.")
@@ -599,11 +694,30 @@ def fetch_image(
     h5_path: str,
     index: int,
     *,
-    tile_idx: Optional[int] = None,
+    tile_idx: int | None = None,
     dataset_key: str = "imgs",
-    resize_to: Optional[Tuple[int, int]] = None,
+    resize_to: tuple[int, int] | None = None,
 ) -> np.ndarray:
-    """Image only."""
+    """Image only.
+
+    Parameters
+    ----------
+    h5_path : str
+        Path to the simulated-image HDF5 dataset.
+    index : int
+        Zero-based position of the item to read or process.
+    tile_idx : Optional[int]
+        Tile index within the selected sample. Default is ``None``.
+    dataset_key : str
+        HDF5 key identifying the requested dataset. Default is ``'imgs'``.
+    resize_to : Optional[Tuple[int, int]]
+        Optional output image size used by the resize operation. Default is ``None``.
+
+    Returns
+    -------
+    numpy.ndarray
+        RGB image from the selected dataset entry.
+    """
     rgb, _ = fetch_item(
         h5_path,
         index,
@@ -620,14 +734,44 @@ def fetch_image_with_targets(
     h5_path: str,
     index: int,
     *,
-    tile_idx: Optional[int] = None,
+    tile_idx: int | None = None,
     image_key: str = "imgs",
     target_key: str = "tgts",
-    resize_to: Optional[Tuple[int, int]] = None,
-    target_resize_to: Optional[Tuple[int, int]] = None,
+    resize_to: tuple[int, int] | None = None,
+    target_resize_to: tuple[int, int] | None = None,
     return_channel_last: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Image + targets."""
+    """Image + targets.
+
+    Parameters
+    ----------
+    h5_path : str
+        Path to the simulated-image HDF5 dataset.
+    index : int
+        Zero-based position of the item to read or process.
+    tile_idx : Optional[int]
+        Tile index within the selected sample. Default is ``None``.
+    image_key : str
+        HDF5 dataset key containing source images. Default is ``'imgs'``.
+    target_key : str
+        HDF5 dataset key containing target masks or labels. Default is ``'tgts'``.
+    resize_to : Optional[Tuple[int, int]]
+        Optional output image size used by the resize operation. Default is ``None``.
+    target_resize_to : Optional[Tuple[int, int]]
+        Optional output spatial size for target masks. Default is ``None``.
+    return_channel_last : bool
+        Whether returned image arrays place the channel dimension last. Default is ``True``.
+
+    Returns
+    -------
+    tuple[numpy.ndarray, numpy.ndarray]
+        Tuple containing ``rgb``, ``tgts``, in that order.
+
+    Raises
+    ------
+    KeyError
+        No targets found at key '{target_key}'.
+    """
     rgb, tgts = fetch_item(
         h5_path,
         index,
@@ -646,11 +790,30 @@ def fetch_images(
     h5_path: str,
     indices: Sequence[int],
     *,
-    tile_idx: Optional[int] = None,
+    tile_idx: int | None = None,
     dataset_key: str = "imgs",
-    resize_to: Optional[Tuple[int, int]] = (240,240),
-) -> List[np.ndarray]:
-    """Fetch multiple images using `fetch_image` for convenience."""
+    resize_to: tuple[int, int] | None = (240,240),
+) -> list[np.ndarray]:
+    """Fetch multiple images using `fetch_image` for convenience.
+
+    Parameters
+    ----------
+    h5_path : str
+        Path to the simulated-image HDF5 dataset.
+    indices : Sequence[int]
+        Optional subset of dataset record indices.
+    tile_idx : Optional[int]
+        Tile index within the selected sample. Default is ``None``.
+    dataset_key : str
+        HDF5 key identifying the requested dataset. Default is ``'imgs'``.
+    resize_to : Optional[Tuple[int, int]]
+        Optional output image size used by the resize operation. Default is ``(240, 240)``.
+
+    Returns
+    -------
+    list of numpy.ndarray
+        Loaded images in the same order as the requested record indices.
+    """
     return [
         fetch_image(h5_path, i, dataset_key=dataset_key, resize_to=resize_to, tile_idx=tile_idx)
         for i in indices
@@ -663,6 +826,25 @@ def get_dataset_statistics(
     output_filename: str = "dataset_statistics"
 ) -> pd.DataFrame:
 
+    """Read simulation metadata from HDF5 and cache its statistics table as CSV.
+
+    Parameters
+    ----------
+    h5_path : str
+        Path to the simulated-image HDF5 dataset.
+    dataset_type : Literal['train', 'test', 'val']
+        Dataset format or category selector used by the loader. Default is ``'train'``.
+    output_dir : str
+        Directory in which generated outputs are stored. Default is ``'./figure_data/'``.
+    output_filename : str
+        Filename used for the cached or generated output. Default is
+        ``'dataset_statistics'``.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Simulation metadata from HDF5 and cache its statistics table as CSV.
+    """
     ds_filename = os.path.basename(h5_path)
     crop_method = ds_filename.split(f"_{dataset_type}")[0]
     save_suffix = f"_{dataset_type}_{crop_method}"
@@ -688,6 +870,18 @@ def get_dataset_statistics(
     return df
 
 def _maybe_float(x):
+    """Convert numeric strings to float while preserving other values.
+
+    Parameters
+    ----------
+    x : object
+        Scalar value to format or convert using the helper's stated rules.
+
+    Returns
+    -------
+    object
+        Converted number if possible, otherwise the original value.
+    """
     if isinstance(x, (int, float)) or x is None:
         return x
     if isinstance(x, str):
@@ -698,18 +892,45 @@ def _maybe_float(x):
     return x
 
 def _read_run_meta(run_dir: str, unet_mode: str, tag: str) -> dict:
-    """Read the optional run_meta_*.json next to the log for extra fields."""
+    """Read the optional run_meta_*.json next to the log for extra fields.
+
+    Parameters
+    ----------
+    run_dir : str
+        Directory containing a training run's logs and model checkpoints.
+    unet_mode : str
+        UNet model size selected by the pipeline.
+    tag : str
+        XML tag text to inspect or rewrite.
+
+    Returns
+    -------
+    dict
+        The optional run_meta_*.json next to the log for extra fields.
+    """
     meta_path = os.path.join(run_dir, f"run_meta_{unet_mode}_{tag}.json")
     if os.path.isfile(meta_path):
         try:
-            with open(meta_path, "r", encoding="utf-8") as f:
+            with open(meta_path, encoding="utf-8") as f:
                 return json.load(f)
         except Exception:
             return {}
     return {}
 
 def _yield_rows_from_log(log_path: str) -> Iterable[dict]:
-    """Yield one row per (epoch, split=train/val)."""
+    """Yield one row per (epoch, split=train/val).
+
+    Parameters
+    ----------
+    log_path : str
+        Path to the training log or metric file.
+
+    Yields
+    ------
+    dict
+        One flattened metric record per epoch and train/validation split, including run
+        metadata and source-log identity.
+    """
     m = _LOG_RE.search(os.path.basename(log_path))
     parsed = m.groupdict() if m else {}
     unet_mode = parsed.get("unet_mode")
@@ -720,7 +941,7 @@ def _yield_rows_from_log(log_path: str) -> Iterable[dict]:
     run_dir = os.path.dirname(log_path)
     meta = _read_run_meta(run_dir, unet_mode or "", tag or "")
 
-    with open(log_path, "r", encoding="utf-8") as f:
+    with open(log_path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -773,12 +994,30 @@ def _yield_rows_from_log(log_path: str) -> Iterable[dict]:
                 yield row
 
 def get_loss_data(model_output_dir: str, recursive: bool = True,
-                  extra_globs: Optional[list[str]] = None,
+                  extra_globs: list[str] | None = None,
                   output_dir: str = "",
                   output_filename: str = "loss_values_training") -> pd.DataFrame:
-    """
-    Scan base_dir for log_*.jsonl files, read them, and return a tidy DataFrame.
+    """Scan base_dir for log_*.jsonl files, read them, and return a tidy DataFrame.
     One row per (epoch, split). Columns include identifiers and all metrics.
+
+    Parameters
+    ----------
+    model_output_dir : str
+        Directory containing trained model checkpoints and training outputs.
+    recursive : bool
+        Whether to include images in nested folders. Default is ``True``.
+    extra_globs : Optional[list[str]]
+        Additional filename patterns included while collecting inputs. Default is ``None``.
+    output_dir : str
+        Directory in which generated outputs are stored. Default is ``''``.
+    output_filename : str
+        Filename used for the cached or generated output. Default is
+        ``'loss_values_training'``.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Training log records, or an empty table if no usable records are found.
     """
 
     output_file = os.path.join(output_dir, f"{output_filename}.csv")
@@ -818,14 +1057,33 @@ def get_loss_data(model_output_dir: str, recursive: bool = True,
 
 def generate_param_showcase(
     sim_config: Any,
-    camera: Optional[Any],
+    camera: Any | None,
     sweep: Mapping[str, Sequence[Any]],
-    base_overrides: Optional[Mapping[str, Any]] = None,
+    base_overrides: Mapping[str, Any] | None = None,
     seed: int = 0,
-) -> Dict[str, Any]:
-    """
-    Builds a grid where each row is a parameter and each column is one value.
+) -> dict[str, Any]:
+    """Builds a grid where each row is a parameter and each column is one value.
     Returns a dict with images, metas, and figure objects for further use.
+
+    Parameters
+    ----------
+    sim_config : Any
+        Scene-simulation configuration used to sample simulator keyword arguments.
+    camera : Optional[Any]
+        Camera-dimension configuration used to sample image height and width.
+    sweep : Mapping[str, Sequence[Any]]
+        Mapping from simulation parameters to the values shown in the sweep.
+    base_overrides : Optional[Mapping[str, Any]]
+        Shared simulation parameter overrides applied before individual sweep values.
+        Default is ``None``.
+    seed : int
+        Random seed for reproducible sampling. Default is ``0``.
+
+    Returns
+    -------
+    Dict[str, Any]
+        Result mapping with keys ``images``, ``metas``, ``targets``, ``param_names``,
+        ``value_lists``, ``base_kwargs``, ``n_rows``, ``n_cols``.
     """
     rng = np.random.default_rng(seed)
 
@@ -848,9 +1106,9 @@ def generate_param_showcase(
     n_cols = max(len(vs) for vs in value_lists) if value_lists else 0
 
     # Storage
-    images: List[List[np.ndarray]] = [[None]*n_cols for _ in range(n_rows)]
-    metas:  List[List[Dict[str, Any]]] = [[None]*n_cols for _ in range(n_rows)]
-    targets: List[List[Dict[str, Any]]] = [[None]*n_cols for _ in range(n_rows)]
+    images: list[list[np.ndarray]] = [[None]*n_cols for _ in range(n_rows)]
+    metas:  list[list[dict[str, Any]]] = [[None]*n_cols for _ in range(n_rows)]
+    targets: list[list[dict[str, Any]]] = [[None]*n_cols for _ in range(n_rows)]
 
     # Generate tiles
     tile_idx = 0
@@ -882,6 +1140,25 @@ def generate_param_showcase(
     }
 
 def _read_validation_csvs(in_file) -> pd.DataFrame:
+    """Read one validation CSV or concatenate a nonempty list of CSV files.
+
+    Parameters
+    ----------
+    in_file : str or os.PathLike
+        Input CSV path or list of CSV paths.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One validation CSV or concatenate a nonempty list of CSV files.
+
+    Raises
+    ------
+    FileNotFoundError
+        No validation CSV files found. Validation CSV not found: {in_file}
+    TypeError
+        in_file must be str or list[str].
+    """
     if isinstance(in_file, list):
         if len(in_file) == 0:
             raise FileNotFoundError("No validation CSV files found.")
@@ -905,6 +1182,20 @@ def _first_existing_column(
     data: pd.DataFrame,
     candidates: list[str],
 ) -> str | None:
+    """Return the first candidate column present in a DataFrame, or None.
+
+    Parameters
+    ----------
+    data : pandas.DataFrame
+        Input data consumed by this analysis or plotting operation.
+    candidates : list[str]
+        Candidate names examined in priority order.
+
+    Returns
+    -------
+    str | None
+        The first candidate column present in a DataFrame, or None.
+    """
     for col in candidates:
         if col in data.columns:
             return col
@@ -916,9 +1207,23 @@ def _add_count_error_pct(
     *,
     mode: str,
 ) -> pd.DataFrame:
-    """
-    Add count_error_pct in a schema-tolerant way.
+    """Add count_error_pct in a schema-tolerant way.
 
+    Parameters
+    ----------
+    data : pandas.DataFrame
+        Input data consumed by this analysis or plotting operation.
+    mode : str
+        Dataset category selecting the count denominator and compatible metric columns;
+        training uses simulation counts.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Validation records with the percentage error field when calculable.
+
+    Notes
+    -----
     Refactored validation preferred columns:
       - count_error_instances_vs_stored_labels
       - count_error_components_vs_stored_labels
@@ -994,8 +1299,17 @@ def _add_count_error_pct(
 
 
 def _drop_validation_duplicates(data: pd.DataFrame) -> pd.DataFrame:
-    """
-    Drop duplicated rows if combined and individual CSVs were accidentally loaded.
+    """Drop duplicated rows if combined and individual CSVs were accidentally loaded.
+
+    Parameters
+    ----------
+    data : pandas.DataFrame
+        Input data consumed by this analysis or plotting operation.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Table with repeated validation observations removed.
     """
     dedup_cols = [
         c for c in [
@@ -1024,6 +1338,29 @@ def _training_files(
     unet_size: str,
     crop_method: str,
 ) -> str | list[str]:
+    """Locate combined or individual training-validation CSV files for the selected mode.
+
+    Parameters
+    ----------
+    results_dir : str
+        Directory containing or receiving analysis and validation results.
+    seg_method : str
+        Segmentation-method selector used to choose the configured implementation.
+    unet_size : str
+        UNet model size used for model selection or validation.
+    crop_method : str
+        Method used to select or resize the displayed image crop.
+
+    Returns
+    -------
+    str | list[str]
+        Selected training validation CSV paths.
+
+    Raises
+    ------
+    FileNotFoundError
+        No training validation files found in {results_dir} for seg_method={seg_method}.
+    """
     if crop_method == "combined":
         combined_file = os.path.join(
             results_dir,
@@ -1072,9 +1409,37 @@ def get_validation_data(
     ] = "combined",
     comparison_images: Literal["external_images", "tiles"] = "tiles",
 ) -> pd.DataFrame:
-    """
-    Load validation results for figures.
+    """Load validation results for figures.
 
+    Parameters
+    ----------
+    results_dir : str or os.PathLike
+        Directory containing or receiving analysis and validation results.
+    mode : Literal['training', 'testing', 'human', 'imageJ']
+        Validation category used to locate and interpret the requested result CSV.
+    seg_method : Literal['inst_seg', 'conventional']
+        Segmentation-method selector used to choose the configured implementation. Default
+        is ``'inst_seg'``.
+    unet_size : Literal['small', 'medium', 'large']
+        UNet model size used for model selection or validation. Default is ``'small'``.
+    crop_method : Literal['pad_resize', 'crop_well_resize', 'tiles', 'combined']
+        Method used to select or resize the displayed image crop. Default is ``'combined'``.
+    comparison_images : Literal['external_images', 'tiles']
+        Source of validation images, such as external images or simulated tiles. Default is
+        ``'tiles'``.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Validation results for figures.
+
+    Raises
+    ------
+    ValueError
+        Unknown mode {mode}
+
+    Notes
+    -----
     Supports both the old validation schema and the refactored schema where
     count-error columns were renamed explicitly.
     """
@@ -1120,6 +1485,22 @@ def _prep_config_for_unet_comparison(
     models_dir: str,
     unet_mode: Literal["large", "medium", "small"],
 ) -> dict:
+    """Copy a UNet configuration and set checkpoint, size, and preprocessing options.
+
+    Parameters
+    ----------
+    cfg : dict
+        Configuration object controlling this component.
+    models_dir : str
+        Directory containing model checkpoint files.
+    unet_mode : Literal['large', 'medium', 'small']
+        UNet model size selected by the pipeline.
+
+    Returns
+    -------
+    dict
+        Copy of the inference configuration with the requested model settings.
+    """
     cfg = copy.deepcopy(cfg)
     cfg["model_dir"] = models_dir
     cfg["unet_mode"] = unet_mode
@@ -1131,9 +1512,19 @@ def _prep_config_for_unet_comparison(
 
 @dataclass(frozen=True)
 class Inset:
-    """
-    Square crop region.
+    """Square crop region.
 
+    Attributes
+    ----------
+    x : int
+        Horizontal column coordinate in pixels.
+    y : int
+        Vertical row coordinate in pixels.
+    size : int
+        Side length of the square crop, in pixels.
+
+    Notes
+    -----
     Coordinates use image-array convention:
         x = column index
         y = row index
@@ -1154,6 +1545,27 @@ MICROSCOPY_IMAGE_CONFIG = {
 
 
 def _crop_inset_array(arr: np.ndarray, inset: Inset) -> np.ndarray:
+    """Extract a validated square inset from a two-dimensional or channel-last image.
+
+    Parameters
+    ----------
+    arr : numpy.ndarray
+        Image or label array with spatial dimensions first and optional trailing channels.
+    inset : Inset
+        Square inset specification with pixel coordinates and side length.
+
+    Returns
+    -------
+    numpy.ndarray
+        A validated square inset from a two-dimensional or channel-last image.
+
+    Raises
+    ------
+    ValueError
+        Expected 2D or HWC image array, got shape {arr.shape}. inset.size must be positive,
+        got {inset.size}. Inset starts outside image: x={x0}, y={y0}. Inset exceeds image
+        bounds. Inset x=[{x0}, {x1}), y=[{y0}, {y1}); image width={w}, height={h}.
+    """
     arr = np.asarray(arr)
 
     if arr.ndim not in (2, 3):
@@ -1187,12 +1599,37 @@ def _load_real_life_unet_input_tile(
     ext_images_dir: str,
     image_config: dict[str, Any],
     page: int = 0,
-    max_mp: Optional[float] = 200.0,
+    max_mp: float | None = 200.0,
 ) -> dict[str, Any]:
-    """
-    Load a real-life microscopy image and crop the selected UNet input tile.
+    """Load a real-life microscopy image and crop the selected UNet input tile.
 
-    Returns:
+    Parameters
+    ----------
+    ext_images_dir : str
+        Root directory containing external microscopy image sets.
+    image_config : dict[str, Any]
+        Image-processing configuration used to read or segment the selected image.
+    page : int
+        Page index selected from the multi-page image or document. Default is ``0``.
+    max_mp : Optional[float]
+        Maximum image area in megapixels before downsampling. Default is ``200.0``.
+
+    Returns
+    -------
+    dict[str, Any]
+        Result mapping with keys ``full_image``, ``tile``, ``inset``, ``base_dir``,
+        ``image_path``, ``load_report``.
+
+    Raises
+    ------
+    ValueError
+        Expected cropped tile to be HWC, got shape {tile.shape}. Unexpected tile shape
+        {tile.shape}; expected ({inset.size}, {inset.size}, C). Expected 3-channel tile, got
+        shape {tile.shape}.
+
+    Notes
+    -----
+    Selected fields:
         full_image: HWC float32 image in [0, 1]
         tile: HWC float32 512x512 crop in [0, 1]
         load_report: loader metadata
@@ -1253,11 +1690,39 @@ def generate_unet_comparison(
     output_dir: str,
     output_filename: str = "unet_segmentation_comparison",
     redo_analysis: bool = False,
-    image_config: Optional[dict[str, Any]] = None,
+    image_config: dict[str, Any] | None = None,
 ) -> dict:
-    """
-    Compare small, medium, and large UNets on a real-life microscopy crop.
+    """Compare small, medium, and large UNets on a real-life microscopy crop.
 
+    Parameters
+    ----------
+    models_dir : str
+        Directory containing model checkpoint files.
+    ext_images_dir : str
+        Root directory containing external microscopy image sets.
+    unet_base_config : Any
+        Base UNet segmentation configuration copied for the experiment.
+    segmenter_class : Any
+        Segmenter implementation instantiated for the comparison.
+    output_dir : str
+        Directory in which generated outputs are stored.
+    output_filename : str
+        Filename used for the cached or generated output. Default is
+        ``'unet_segmentation_comparison'``.
+    redo_analysis : bool
+        Whether to recompute analysis instead of using available cached results. Default is
+        ``False``.
+    image_config : Optional[dict[str, Any]]
+        Image-processing configuration used to read or segment the selected image. Default
+        is ``None``.
+
+    Returns
+    -------
+    dict
+        Cached or newly calculated outputs for the three model sizes.
+
+    Notes
+    -----
     The image is loaded with scale=True, so the input tile is float32 in [0, 1].
     Further UNet normalization is handled by SegmenterUNet according to the
     model config.
@@ -1327,6 +1792,24 @@ def segment_image_unet(models_dir: str,
                        unet_base_config: Any,
                        segmenter_class: Any) -> np.ndarray:
 
+    """Run the configured small UNet and return its probability heads.
+
+    Parameters
+    ----------
+    models_dir : str
+        Directory containing model checkpoint files.
+    img : numpy.ndarray
+        Input image array.
+    unet_base_config : Any
+        Base UNet segmentation configuration copied for the experiment.
+    segmenter_class : Any
+        Segmenter implementation instantiated for the comparison.
+
+    Returns
+    -------
+    numpy.ndarray
+        Prediction fields produced by the configured UNet.
+    """
     cfg = _prep_config_for_unet_comparison(unet_base_config, models_dir, "small")
     seg = segmenter_class.from_config(cfg)
     pred = seg(img)["probs"]
@@ -1334,6 +1817,25 @@ def segment_image_unet(models_dir: str,
 
 def segment_well_plates(output_dir: str,
                         output_filename: str = "well_results.dict") -> dict:
+    """Read a cached well-result dictionary when the existing branch permits it.
+
+    Parameters
+    ----------
+    output_dir : str
+        Directory in which generated outputs are stored.
+    output_filename : str
+        Filename used for the cached or generated output. Default is
+        ``'well_results.dict'``.
+
+    Returns
+    -------
+    dict
+        A cached well-result dictionary when the existing branch permits it.
+
+    Notes
+    -----
+    This existing helper only contains a cache-read branch. It refers to the global name redo_analysis, which is not defined in this module; an existing cache may therefore trigger NameError. No segmentation is performed by the current body.
+    """
     output_file = os.path.join(output_dir, f"{output_filename}.dict")
     existing_file = check_for_file(output_file)
     if existing_file is not None and not redo_analysis:
@@ -1347,6 +1849,27 @@ def instance_labels_to_rgb(
     background_label: int = 0,
     seed: int = 42,
 ) -> np.ndarray:
+    """Assign reproducible random uint8 RGB colors to instance labels.
+
+    Parameters
+    ----------
+    label_img : numpy.ndarray
+        Integer image whose positive values identify distinct instances.
+    background_label : int
+        Instance label reserved for the background. Default is ``0``.
+    seed : int
+        Random seed for reproducible sampling. Default is ``42``.
+
+    Returns
+    -------
+    numpy.ndarray
+        RGB array of colors assigned to the instance labels.
+
+    Raises
+    ------
+    ValueError
+        label_img must be a 2D array
+    """
     if label_img.ndim != 2:
         raise ValueError("label_img must be a 2D array")
 
@@ -1372,6 +1895,27 @@ def resize_square_image(
     target_size: tuple[int, int] = TARGET_IMAGE_SIZE,
     interpolation: int = cv2.INTER_LINEAR,
 ) -> np.ndarray:
+    """Require a square image and resize it with the supplied OpenCV interpolation.
+
+    Parameters
+    ----------
+    image : numpy.ndarray
+        Input image array; channel order and normalization follow the calling pipeline.
+    target_size : tuple[int, int]
+        OpenCV output size as (width, height), in pixels. Default is ``TARGET_IMAGE_SIZE``.
+    interpolation : int
+        OpenCV interpolation flag used for resizing. Default is ``cv2.INTER_LINEAR``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Square image at the requested size.
+
+    Raises
+    ------
+    ValueError
+        image must have shape (H, W) or (H, W, C) image must already be square
+    """
     if image.ndim not in (2, 3):
         raise ValueError("image must have shape (H, W) or (H, W, C)")
 
@@ -1383,10 +1927,48 @@ def resize_square_image(
 
 
 def prepare_image(image: np.ndarray, is_segmentation: bool = False) -> np.ndarray:
+    """Resize a square display image using nearest-neighbor or cubic interpolation.
+
+    Parameters
+    ----------
+    image : numpy.ndarray
+        Input image array; channel order and normalization follow the calling pipeline.
+    is_segmentation : bool
+        Whether the input is a label or segmentation display requiring nearest-neighbor
+        resizing. Default is ``False``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Display image resized with the selected interpolation.
+    """
     interpolation = cv2.INTER_NEAREST if is_segmentation else cv2.INTER_CUBIC
     return resize_square_image(image, interpolation=interpolation)
 
 def crop_square(image: np.ndarray, x: int, y: int, length: int) -> np.ndarray:
+    """Extract a square crop after checking its bounds and positive side length.
+
+    Parameters
+    ----------
+    image : numpy.ndarray
+        Input image array; channel order and normalization follow the calling pipeline.
+    x : int
+        Horizontal column coordinate in pixels.
+    y : int
+        Vertical row coordinate in pixels.
+    length : int
+        Side length of the square crop, in pixels.
+
+    Returns
+    -------
+    numpy.ndarray
+        A square crop after checking its bounds and positive side length.
+
+    Raises
+    ------
+    ValueError
+        length must be > 0 Crop square is outside image bounds
+    """
     if length <= 0:
         raise ValueError("length must be > 0")
 
@@ -1403,6 +1985,25 @@ def _load_crop_resize_image(
     crop_params: tuple[int, int, int],
     scale: bool = True,
 ) -> np.ndarray:
+    """Load an image and extract the requested square crop.
+
+    Parameters
+    ----------
+    file_name : str
+        File path or unique basename identifying the selected FCS file.
+    base_dir : str
+        Directory under which the result is resolved.
+    crop_params : tuple[int, int, int]
+        Square crop as (x, y, side length), in pixels.
+    scale : bool
+        Whether image loading scales the source intensities before cropping. Default is
+        ``True``.
+
+    Returns
+    -------
+    numpy.ndarray
+        An image and extract the requested square crop.
+    """
     image, _ = load_image(file_name, base_dir=base_dir, scale=scale, as_chw=False)
     x, y, length = crop_params
     image = crop_square(image, x=x, y=y, length=length)
@@ -1416,6 +2017,24 @@ def load_or_create_figure_1_image_cache(
     force_recompute: bool = False,
 ) -> dict[str, np.ndarray]:
 
+    """Load cached example arrays or regenerate and save image and segmentation examples.
+
+    Parameters
+    ----------
+    cache_path : str
+        Path to the persisted intermediate-data cache.
+    model_dir : str
+        Directory containing model checkpoint files. Default is ``'../final/models'``.
+    model_file : str
+        Model checkpoint filename. Default is ``'best_small_tiles_S512_seed187.pth'``.
+    force_recompute : bool
+        If True, regenerate data even when the cache exists. Default is ``False``.
+
+    Returns
+    -------
+    dict[str, numpy.ndarray]
+        Cached or newly generated example images and segmentation arrays.
+    """
     if os.path.exists(cache_path) and not force_recompute:
         cached = np.load(cache_path)
         return {key: cached[key] for key in cached.files}
@@ -1497,6 +2116,25 @@ def load_or_create_figure_1_image_cache(
     return data
 
 def _read_rgb_image(image_path: str) -> np.ndarray:
+    """Read an image with OpenCV and convert BGR or BGRA channels for display.
+
+    Parameters
+    ----------
+    image_path : str
+        Image path relative to the job root.
+
+    Returns
+    -------
+    numpy.ndarray
+        Image array converted from OpenCV channel order for display.
+
+    Raises
+    ------
+    FileNotFoundError
+        Could not read image: {image_path}
+    ValueError
+        Unsupported image shape: {img.shape}
+    """
     img = cv2.imread(image_path, cv2.IMREAD_UNCHANGED)
     if img is None:
         raise FileNotFoundError(f"Could not read image: {image_path}")
@@ -1535,12 +2173,79 @@ def fill_and_recalculate_frac_pos_from_scores_random(
     overwrite_adjusted_score=True,
     random_seed=0,
 ):
-    """
-    1. Simulate raw frac_pos for human annotators from their categorical scores.
+    """1. Simulate raw frac_pos for human annotators from their categorical scores.
     2. Keep existing raw frac_pos for method annotators such as unet/imageJ.
     3. Recalculate corrected_frac_pos for humans and methods.
     4. Recalculate adjusted_score from corrected_frac_pos by default.
 
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        Dataframe containing the input observations and metadata.
+    human_annotators : tuple
+        Names identifying human-annotation rows in the comparison table. Default is ``('1',
+        '2')``.
+    method_annotators : tuple
+        Names identifying automated-method rows in the comparison table. Default is
+        ``('unet', 'imageJ')``.
+    score_col : str
+        Column containing the original categorical score. Default is ``'score'``.
+    adjusted_score_col : str
+        Column containing the score after control-based adjustment. Default is
+        ``'adjusted_score'``.
+    annotator_col : str
+        Column containing the annotator or method identifier. Default is ``'Annotator'``.
+    experiment_col : str
+        Column identifying the source experiment. Default is ``'Folder'``.
+    role_col : str
+        Column identifying sample, positive-control, and negative-control roles. Default is
+        ``'role'``.
+    frac_pos_col : str
+        Column containing the original positive-cell fraction. Default is ``'frac_pos'``.
+    corrected_frac_pos_col : str
+        Column containing the control-corrected positive-cell fraction. Default is
+        ``'corrected_frac_pos'``.
+    score_source_for_adjusted : {"corrected_frac_pos", "frac_pos"}
+        Which fraction column to use for recalculating adjusted_score.
+
+        Usually use:
+            "corrected_frac_pos"
+
+        Use "frac_pos" only if you want raw, uncorrected scores. Default is
+        ``'corrected_frac_pos'``.
+    pc_ref_col : str
+        Column containing the positive-control reference value. Default is ``'pc_ref_raw'``.
+    nc_ref_col : str
+        Column containing the negative-control reference value. Default is ``'nc_ref_raw'``.
+    score_to_range : mapping or None
+        Mapping from categorical scores to positive-fraction intervals. Default is ``None``.
+    positive_role : str
+        Role label used to identify positive-control rows. Default is ``'positive'``.
+    negative_role : str
+        Role label used to identify negative-control rows. Default is ``'negative'``.
+    overwrite_human_frac_pos : bool
+        Whether to replace existing human positive-fraction values. Default is ``True``.
+    overwrite_corrected_frac_pos : bool
+        Whether to replace existing control-corrected fractions. Default is ``True``.
+    overwrite_adjusted_score : bool
+        Whether to replace existing adjusted score values. Default is ``True``.
+    random_seed : int
+        Seed used to initialize the local random-number generator. Default is ``0``.
+
+    Returns
+    -------
+    tuple
+        Tuple containing ``df_out``, ``refs``, in that order.
+
+    Raises
+    ------
+    ValueError
+        score_source_for_adjusted must be 'corrected_frac_pos' or 'frac_pos' Missing
+        required columns: {sorted(missing_cols)} Some human scores could not be mapped to
+        ranges. Unmapped scores: {bad_scores}
+
+    Notes
+    -----
     Correction is done separately per:
         Folder + Annotator
 
@@ -1557,16 +2262,6 @@ def fill_and_recalculate_frac_pos_from_scores_random(
         <= 50  -> 4
         <= 80  -> 6
         > 80   -> 8
-
-    Parameters
-    ----------
-    score_source_for_adjusted : {"corrected_frac_pos", "frac_pos"}
-        Which fraction column to use for recalculating adjusted_score.
-
-        Usually use:
-            "corrected_frac_pos"
-
-        Use "frac_pos" only if you want raw, uncorrected scores.
     """
 
     df_out = df.copy()
@@ -1716,6 +2411,18 @@ def fill_and_recalculate_frac_pos_from_scores_random(
         score_input_col = frac_pos_col
 
     def convert_frac_pos_to_score(frac_pos):
+        """Convert a positive percentage to the configured discrete score bins.
+
+        Parameters
+        ----------
+        frac_pos : object
+            Positive-cell fraction used to assign the categorical score.
+
+        Returns
+        -------
+        object or int
+            Ordinal score, or NaN when the percentage cannot be scored.
+        """
         if pd.isna(frac_pos):
             return np.nan
         if frac_pos <= 10:
@@ -1747,6 +2454,18 @@ def fill_and_recalculate_frac_pos_from_scores_random(
 
 def get_score_frame(validation_results_dir):
 
+    """Load annotator score tables, combine them, and fill derived positive percentages.
+
+    Parameters
+    ----------
+    validation_results_dir : str or os.PathLike
+        Directory containing cached validation tables and analysis results.
+
+    Returns
+    -------
+    object
+        Annotator score tables, combine them, and fill derived positive percentages.
+    """
     from ..validation.experiment_readouts import concat_annotator_frames
 
     """\
@@ -1788,12 +2507,48 @@ def get_score_frame(validation_results_dir):
 
 
 def _supplement_level(metric_level: str) -> str:
+    """Convert the requested comparison level to its CSV label.
+
+    Parameters
+    ----------
+    metric_level : str
+        Use PER_IMAGE for image-level records or PER_TILE for separate tiles.
+
+    Returns
+    -------
+    str
+        Either image or tile.
+
+    Raises
+    ------
+    ValueError
+        The requested level is not PER_IMAGE or PER_TILE.
+    """
     if metric_level not in ("PER_IMAGE", "PER_TILE"):
         raise ValueError("metric_level must be 'PER_IMAGE' or 'PER_TILE'")
     return "image" if metric_level == "PER_IMAGE" else "tile"
 
 
 def _supplement_read_csv(path: str | _SupplementPath) -> pd.DataFrame:
+    """Read a nonempty segmentation comparison CSV.
+
+    Parameters
+    ----------
+    path : str | _SupplementPath
+        Path to the input CSV.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Source measurements with all columns retained.
+
+    Raises
+    ------
+    FileNotFoundError
+        The source file is missing.
+    ValueError
+        The source table is empty.
+    """
     path = _SupplementPath(path)
     if not path.is_file():
         raise FileNotFoundError(f"Missing comparison CSV: {path}")
@@ -1804,12 +2559,49 @@ def _supplement_read_csv(path: str | _SupplementPath) -> pd.DataFrame:
 
 
 def _supplement_require(frame: pd.DataFrame, columns, source: str) -> None:
+    """Check that all required fields are present.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        Source observations with the columns used by this operation.
+    columns : iterable of str
+        Names of required columns.
+    source : str
+        Source label for diagnostic messages.
+
+    Raises
+    ------
+    KeyError
+        A required column is missing.
+    """
     missing = sorted(set(columns) - set(frame.columns))
     if missing:
         raise KeyError(f"{source}: missing required columns {missing}")
 
 
 def _supplement_numeric(frame: pd.DataFrame, metrics, source: str) -> pd.DataFrame:
+    """Convert selected fields and check finite scores against [0, 1].
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        Source observations with the columns used by this operation.
+    metrics : iterable of str
+        Names of the measurements to load or check.
+    source : str
+        Source label for diagnostic messages.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Copy with numeric measurements and NaN for failed conversions.
+
+    Raises
+    ------
+    ValueError
+        A nonmissing measurement is nonfinite or outside [0, 1].
+    """
     _supplement_require(frame, metrics, source)
     frame = frame.copy()
     for key in metrics:
@@ -1825,7 +2617,23 @@ def _supplement_paired_metric(
     metric: str,
     methods: tuple[str, ...] = SUPPLEMENT_METHODS,
 ) -> pd.DataFrame:
-    """Retain the exact same source image/tile for the two methods."""
+    """Select complete image or tile comparisons across the requested methods.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        Source observations with the columns used by this operation.
+    metric : str
+        Measurement column to display or compare.
+    methods : tuple[str, ...], optional
+        Algorithm names in the desired comparison order. Default is
+        ``SUPPLEMENT_METHODS``.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Long-form scores with one record per retained observation and method.
+    """
     _supplement_require(frame, ["image_id", "algorithm", metric], "metric pairing")
     selected = frame.loc[frame["algorithm"].isin(methods),
                          ["image_id", "algorithm", metric]].copy()
@@ -1850,8 +2658,27 @@ def plot_segmentation_supplement_metric(
     methods: tuple[str, ...] = SUPPLEMENT_METHODS,
     max_strip_points: int | None = 400,
 ) -> None:
-    """Shared white box/gray stripplot; full dataset for box, sample only for dots."""
+    """Plot paired scores with full-data boxes and optionally sampled dots.
+
+    Parameters
+    ----------
+    ax : matplotlib.axes.Axes
+        Axes on which to draw or position the panel label.
+    frame : pandas.DataFrame
+        Source observations with the columns used by this operation.
+    metric : str
+        Measurement column to display or compare.
+    title : str
+        Text above the plot.
+    methods : tuple[str, ...], optional
+        Algorithm names in the desired comparison order. Default is
+        ``SUPPLEMENT_METHODS``.
+    max_strip_points : int | None, optional
+        Limit on displayed strip points. None shows all points. The box plot uses the
+        full selection. Default is ``400``.
+    """
     import seaborn as _supp_sns
+
     from alloviewer.dev.figures import figure_config as _supp_cfg
     from alloviewer.dev.figures import figure_utils as _supp_utils
 
@@ -1908,8 +2735,27 @@ def load_figure_s7_real_metrics(
     metric_level: str = "PER_IMAGE",
     unet_size: str = "small",
 ) -> pd.DataFrame:
-    """S7: real manual ROIs. Image rows pool annotated tiles, not full images.
+    """Load UNet and Cellpose results matched to the same manual annotations.
 
+    Parameters
+    ----------
+    validation_results_dir : str
+        Directory containing the saved validation results.
+    metrics : tuple[str, ...]
+        Names of the measurements to load or check.
+    metric_level : str, optional
+        Use PER_IMAGE for image-level records or PER_TILE for separate tiles. Default
+        is ``'PER_IMAGE'``.
+    unet_size : str, optional
+        UNet checkpoint size to use. Default is ``'small'``.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Identifiers, algorithms and real-image metrics for the selected level.
+
+    Notes
+    -----
     Matching is on (source, annotator, tile), prior to image-level averaging.
     This prevents different annotator sets for UNet and Cellpose.
     """
@@ -1963,7 +2809,28 @@ def load_figure_s8_simulated_metrics(
     unet_size: str = "small",
     seg_method: str = "inst_seg",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """S8: comparable final-instance metrics on simulator-stored /inst GT."""
+    """Read simulated comparisons against stored reference instances.
+
+    Parameters
+    ----------
+    validation_results_dir : str
+        Directory containing the saved validation results.
+    metrics : tuple[str, ...]
+        Names of the measurements to load or check.
+    metric_level : str, optional
+        Use PER_IMAGE for image-level records or PER_TILE for separate tiles. Default
+        is ``'PER_IMAGE'``.
+    unet_size : str, optional
+        UNet checkpoint size to use. Default is ``'small'``.
+    seg_method : str, optional
+        Segmentation method identifier used for the comparison. Default is
+        ``'inst_seg'``.
+
+    Returns
+    -------
+    tuple[pandas.DataFrame, pandas.DataFrame]
+        Selected metric columns and identifiers followed by the original source table.
+    """
     scope = _supplement_level(metric_level)
     path = (_SupplementPath(validation_results_dir) /
             f"testing_val_CPIJ_{unet_size}_{seg_method}.csv")
@@ -1992,6 +2859,27 @@ def load_figure_s8_simulated_metrics(
 
 
 def _supplement_single_setting(frame: pd.DataFrame, key: str):
+    """Require a single recorded Cellpose setting.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        Source observations with the columns used by this operation.
+    key : str
+        Name of the recorded Cellpose setting.
+
+    Returns
+    -------
+    object
+        Unique nonmissing value of the requested field.
+
+    Raises
+    ------
+    KeyError
+        The column is missing.
+    ValueError
+        The column does not have one distinct nonmissing setting.
+    """
     if key not in frame.columns:
         raise KeyError(f"CPIJ CSV does not record Cellpose setting {key!r}")
     values = frame[key].dropna().unique().tolist()
@@ -2011,12 +2899,47 @@ def segment_image_cellpose(
     cellprob_threshold: float,
     expected_version: str | None = None,
 ) -> np.ndarray:
-    """Use the same Cellpose model/adapter as manual and simulated validation.
+    """Segment a scaled RGB image using the validation adapter.
 
+    Parameters
+    ----------
+    img : numpy.ndarray
+        Finite RGB image with channels last and values scaled to [0, 1].
+    use_gpu : bool
+        Request GPU processing for Cellpose.
+    cellpose_model : str | None
+        Model identifier passed to the validation adapter.
+    diameter : float
+        Expected cell diameter in pixels.
+    min_size : int
+        Minimum object size in pixels.
+    flow_threshold : float
+        Cellpose flow error threshold.
+    cellprob_threshold : float
+        Cellpose cell probability threshold.
+    expected_version : str | None, optional
+        Required Cellpose version, or None to skip the version check. Default is
+        ``None``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Two-dimensional instance labels matching the image grid.
+
+    Raises
+    ------
+    ValueError
+        The image or returned mask is invalid.
+    RuntimeError
+        The installed version differs from the requested version.
+
+    Notes
+    -----
     Input is RGB HWC float in [0,1]. Returns the instance-label map only.
     """
     from alloviewer.dev.validation.manual_segmentation_comparison import (
-        _make_cellpose, _predict_cellpose,
+        _make_cellpose,
+        _predict_cellpose,
     )
     img = np.asarray(img, dtype=np.float32)
     if img.ndim != 3 or img.shape[-1] != 3 or not np.isfinite(img).all():
@@ -2047,21 +2970,55 @@ def load_figure_s8_simulated_example(
     seg_method: str = "inst_seg",
     model_file: str | None = None,
 ) -> dict[str, np.ndarray]:
-    """Re-run the CPIJ full-image inference, then crop one representative tile.
+    """Rerun full-image segmentation and crop the selected tile for Figure S8.
 
+    Parameters
+    ----------
+    model_output_dir : str
+        Directory containing the trained model checkpoints.
+    h5_path : str
+        Directory containing the simulated HDF5 datasets.
+    source : pandas.DataFrame
+        Full simulated comparison table recording scored indices and Cellpose
+        settings.
+    img_index : int, optional
+        Index of the simulated scene to illustrate. Default is ``12``.
+    tile_idx : int, optional
+        Index of the tile within the selected scene. Default is ``7``.
+    unet_size : str, optional
+        UNet checkpoint size to use. Default is ``'small'``.
+    seg_method : str, optional
+        Segmentation method identifier used for the comparison. Default is
+        ``'inst_seg'``.
+    model_file : str | None, optional
+        UNet checkpoint filename. Default is ``None``.
+
+    Returns
+    -------
+    dict[str, numpy.ndarray]
+        RGB example and matching reference, UNet and Cellpose instance maps.
+
+    Notes
+    -----
     Ground truth: stored H5 /inst labels. UNet probability heads are stitched
     before instance segmentation, as in simulated_segmentation_comparison.py.
     Cellpose sees the reconstructed full RGB image, not an individual tile.
     """
     import torch
     from torch.utils.data import DataLoader
+
     from alloviewer.dev.segmentation import TiledH5Dataset
     from alloviewer.dev.segmentation.utils import collate_no_meta
     from alloviewer.dev.validation.imageJ_comparison import (
-        _extract_full_hw, _make_segmenter_and_validation_config,
-        _segment_full_probs, stitch_float_tiles_mean, stitch_instance_tiles,
+        _extract_full_hw,
+        _make_segmenter_and_validation_config,
+        _segment_full_probs,
+        stitch_float_tiles_mean,
+        stitch_instance_tiles,
     )
-    from alloviewer.dev.validation.simulated_segmentation_comparison import _full_rgb_from_tiles
+    from alloviewer.dev.validation.simulated_segmentation_comparison import (
+        _full_rgb_from_tiles,
+    )
 
     gt_path = _SupplementPath(h5_path) / "fullres_ground_truth.h5"
     if not gt_path.is_file():
@@ -2188,7 +3145,19 @@ _F4_OUTPUT_NAME = "figure4_review_image_scores.csv"
 
 
 def _f4_score(percent):
-    """CDC raw score: <=10->1, <=20->2, <=50->4, <=80->6, >80->8."""
+    """Convert a positive percentage to the raw CDC score.
+
+    Parameters
+    ----------
+    percent : array_like
+        Scalar or array of percentages on the 0–100 scale.
+
+    Returns
+    -------
+    int or numpy.ndarray
+        Scores 1, 2, 4 and 6 up to 10, 20, 50 and 80 percent respectively, otherwise
+        8. Scalar input gives an integer.
+    """
     p = np.asarray(percent, dtype=float)
     result = np.select(
         (p <= 10, p <= 20, p <= 50, p <= 80), (1, 2, 4, 6), default=8
@@ -2197,7 +3166,22 @@ def _f4_score(percent):
 
 
 def _f4_read_scoring(scores_csv, exclude_duplicate_frankfurt=True, exclude_berlin_dtt=True):
-    """One observation per image with three valid humans and raw UNet measures."""
+    """Select complete three-expert and UNet score records by image.
+
+    Parameters
+    ----------
+    scores_csv : str or pathlib.Path
+        Long-form source file with expert and UNet scores.
+    exclude_duplicate_frankfurt : bool, optional
+        Filter the known repeated Frankfurt run. Default is ``True``.
+    exclude_berlin_dtt : bool, optional
+        Exclude Berlin DTT runs. Default is ``True``.
+
+    Returns
+    -------
+    tuple of pandas.DataFrame
+        Eligible image scores and a separate table of input issues.
+    """
     src = Path(scores_csv)
     if not src.is_file():
         raise FileNotFoundError(src)
@@ -2222,7 +3206,7 @@ def _f4_read_scoring(scores_csv, exclude_duplicate_frankfurt=True, exclude_berli
     records, issues = [], []
     wanted = {"1", "2", "3", "unet"}
     for key, block in raw.groupby(_F4_KEY, dropna=False, sort=False):
-        base = dict(zip(_F4_KEY, key))
+        base = dict(zip(_F4_KEY, key, strict=False))
         block = block.loc[block["Annotator"].isin(wanted)]
         observed, reason = {}, None
         for name, group in block.groupby("Annotator", sort=False):
@@ -2278,6 +3262,25 @@ def _f4_read_scoring(scores_csv, exclude_duplicate_frankfurt=True, exclude_berli
 
 
 def _f4_discover_reviews(review_root, review_folders=None):
+    """Locate macro review folders or normalize the supplied site mapping.
+
+    Parameters
+    ----------
+    review_root : str or pathlib.Path
+        Root containing macro outputs and the optional export manifest.
+    review_folders : dict or None, optional
+        Optional mapping from center to review directories. Default is ``None``.
+
+    Returns
+    -------
+    dict
+        Review directory paths grouped by site.
+
+    Raises
+    ------
+    FileNotFoundError
+        No usable review folders were found.
+    """
     if review_folders is None:
         root = Path(review_root)
         candidates = sorted(root.glob("AlloViewer_FP_FN_FSG_FSO_review_*/AlloViewer_FP_FN_FSG_FSO_review"))
@@ -2302,7 +3305,25 @@ def _f4_discover_reviews(review_root, review_folders=None):
 
 
 def _f4_read_one_review(folder, site):
-    """Read completed image summaries, plus cell-level CSV for consistency checks."""
+    """Check completed image summaries against their individual cell errors.
+
+    Parameters
+    ----------
+    folder : str or pathlib.Path
+        Directory containing one macro review export.
+    site : str
+        Center assigned to these review records.
+
+    Returns
+    -------
+    tuple of pandas.DataFrame
+        Summary and cell tables, both empty if no completed review is available.
+
+    Raises
+    ------
+    ValueError
+        Required fields are missing, entries repeat or cell and image counts disagree.
+    """
     folder = Path(folder)
     summary_path = folder / "combined_image_summary.csv"
     if summary_path.is_file():
@@ -2355,7 +3376,7 @@ def _f4_read_one_review(folder, site):
             raise ValueError(f"{folder}: summaries contain errors but cell CSV is missing/empty")
     else:
         by_image = cells.groupby(["image_name", "error_type"], dropna=False).size().unstack(fill_value=0)
-        for code, col in zip(_F4_ERROR_TYPES, ("fp_count", "fn_count", "fsg_count", "fso_count")):
+        for code, col in zip(_F4_ERROR_TYPES, ("fp_count", "fn_count", "fsg_count", "fso_count"), strict=False):
             expected = summaries.set_index("image_name")[col]
             got = by_image[code] if code in by_image else pd.Series(dtype=int)
             if not (expected == got.reindex(expected.index, fill_value=0)).all():
@@ -2366,8 +3387,20 @@ def _f4_read_one_review(folder, site):
 
 
 def _f4_apply_corrections(data):
-    """FP/FN relabel current ROIs; FSG/FSO add independent missing cell objects.
+    """Recalculate cell counts, percentages and decisions after manual review.
 
+    Parameters
+    ----------
+    data : pandas.DataFrame
+        Combined scoring and manual error counts.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Copy with corrected scores, validity flags and agreement comparisons.
+
+    Notes
+    -----
     AlloViewer raw scoring denominator is n_rois, evidenced by exact recovery
     of integer n_positive from frac_pos*n_rois/100. Ignored uncertain objects
     are not reclassified. This does NOT recompute control-adjusted scores.
@@ -2402,8 +3435,24 @@ def _f4_apply_corrections(data):
 
 
 def _f4_verify_pipeline_counts(reviewed, review_root, output_dir):
-    """Optional QA: confirm the re-exported pipeline agrees with scoring CSV.
+    """Check reviewed counts against the export manifest when available.
 
+    Parameters
+    ----------
+    reviewed : pandas.DataFrame
+        Matched records to compare with the export manifest.
+    review_root : str or pathlib.Path
+        Root containing macro outputs and the optional export manifest.
+    output_dir : str or pathlib.Path
+        Destination for the scoring tables and audit CSVs.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Review records after the optional checks.
+
+    Notes
+    -----
     If the export manifest is not available, mark counts unverified rather
     than pretending the re-export matches the original run.
     """
@@ -2460,8 +3509,37 @@ def prepare_figure4_review_data(
     exclude_duplicate_frankfurt: bool = True,
     exclude_berlin_dtt: bool = True,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Prepare two csv tables for Figure 4 and review audit diagnostics.
+    """Write Figure 4 input tables and diagnostics for the manual review join.
 
+    Parameters
+    ----------
+    scores_csv : str | Path, optional
+        Long-form source file with expert and UNet scores. Default is
+        ``'./results/readout_scores_with_unet.csv'``.
+    review_root : str | Path, optional
+        Root containing macro outputs and the optional export manifest. Default is
+        ``'./unet_median_disagreement_review'``.
+    output_dir : str | Path, optional
+        Destination for the scoring tables and audit CSVs. Default is ``'./results'``.
+    review_folders : dict | None, optional
+        Optional mapping from center to review directories. Default is ``None``.
+    exclude_duplicate_frankfurt : bool, optional
+        Filter the known repeated Frankfurt run. Default is ``True``.
+    exclude_berlin_dtt : bool, optional
+        Exclude Berlin DTT runs. Default is ``True``.
+
+    Returns
+    -------
+    tuple[pandas.DataFrame, pandas.DataFrame]
+        All eligible scoring images and matched completed reviews.
+
+    Raises
+    ------
+    ValueError
+        There are no completed summaries or an image has repeated reviews.
+
+    Notes
+    -----
     Returns (all_eligible_scoring_images, matched_completed_reviews).
     Uses ONLY completed macro summaries. Missing/unmatched reviews are logged,
     never used as evidence for unchanged or changed corrected scores.

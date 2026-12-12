@@ -1,10 +1,9 @@
+"""Assign population labels to event clusters using marker measurements."""
 from __future__ import annotations
-
-from typing import Dict, List
 
 import numpy as np
 
-from .config import DebrisClusterLabelConfig, ClusterLabelConfig
+from .config import ClusterLabelConfig, DebrisClusterLabelConfig
 
 
 def label_clusters(
@@ -14,12 +13,44 @@ def label_clusters(
     X_scatter: np.ndarray,               # shape (n, 2) in the SAME rows/order as y_train
     T_markers: np.ndarray,               # shape (n, m_count) asinh(marker/cofactor), SAME rows/order as y_train
     y_train: np.ndarray,
-    marker_names: List[str],
-    marker_thresholds: Dict[str, float], # thresholds in transformed-asinh space
-) -> Dict[int, str]:
-    """
-    Label clusters using learned per-marker thresholds in transformed space.
+    marker_names: list[str],
+    marker_thresholds: dict[str, float], # thresholds in transformed-asinh space
+) -> dict[int, str]:
+    """Label clusters using learned per-marker thresholds in transformed space.
 
+    Parameters
+    ----------
+    debris_cfg : DebrisClusterLabelConfig
+        Scatter-quantile settings used to identify debris clusters.
+    cluster_label_cfg : ClusterLabelConfig
+        Marker threshold, score, and ambiguity settings for cluster labeling.
+    X_scatter : numpy.ndarray
+        Scatter feature matrix of shape (n_events, 2), with FSC and SSC columns aligned to
+        y_train.
+    T_markers : numpy.ndarray
+        Asinh-transformed marker matrix of shape (n_events, n_markers), aligned to y_train
+        and marker_names.
+    y_train : numpy.ndarray
+        Cluster labels aligned with the scatter and marker rows; -1 denotes noise.
+    marker_names : List[str]
+        Ordered marker names corresponding to the marker feature columns.
+    marker_thresholds : Dict[str, float]
+        Per-marker positive thresholds in transformed units.
+
+    Returns
+    -------
+    Dict[int, str]
+        Mapping from cluster identifiers to assigned population labels.
+
+    Raises
+    ------
+    ValueError
+        X_scatter must be (n,2) [FSC,SSC] for debris detection. T_markers must be
+        (n,m_count) aligned to marker_names. X_scatter, T_markers, and y_train must have
+        same n rows.
+
+    Notes
+    -----
     Rules (cluster-level):
       - Debris: low FSC/SSC medians (scatter-only).
       - Otherwise, for each marker:
@@ -57,7 +88,7 @@ def label_clusters(
 
     thr_vec = np.array([float(marker_thresholds.get(m, np.nan)) for m in marker_names], dtype=float)
 
-    cluster_to_type: Dict[int, str] = {}
+    cluster_to_type: dict[int, str] = {}
 
     for cid in cluster_ids:
         rows = (y_train == cid)

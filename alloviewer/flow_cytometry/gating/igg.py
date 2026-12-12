@@ -1,12 +1,12 @@
+"""Pool control intensities and measure IgG signal within population gates."""
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple
 
 import numpy as np
 
-from .config import IgGCutoffConfig, TransformConfig
 from ..fcs_file import FCSFile
+from .config import IgGCutoffConfig, TransformConfig
 
 
 @dataclass(frozen=True)
@@ -31,6 +31,25 @@ class IgGControlStats:
         Median transformed IgG value in the positive control, when available.
     cutoff_t : float
         IgG positivity cutoff in transformed space.
+
+    Attributes
+    ----------
+    gate : str
+        Gate label.
+    nc_n_events : int
+        Number of negative-control events used for cutoff estimation.
+    pc_n_events : int
+        Number of positive-control events used for cutoff estimation.
+    nc_median_raw : float
+        Median raw IgG value in the negative control.
+    nc_median_t : float
+        Median transformed IgG value in the negative control.
+    pc_median_raw : float or None
+        Median raw IgG value in the positive control, when available.
+    pc_median_t : float or None
+        Median transformed IgG value in the positive control, when available.
+    cutoff_t : float
+        IgG positivity cutoff in transformed space.
     """
 
     gate: str
@@ -38,8 +57,8 @@ class IgGControlStats:
     pc_n_events: int
     nc_median_raw: float
     nc_median_t: float
-    pc_median_raw: Optional[float]
-    pc_median_t: Optional[float]
+    pc_median_raw: float | None
+    pc_median_t: float | None
     cutoff_t: float
 
 
@@ -119,7 +138,7 @@ def _safe_ratio(num: float, den: float) -> float:
     return float(num / den)
 
 
-def _safe_fi(sample: float, neg: float, pos: Optional[float]) -> float:
+def _safe_fi(sample: float, neg: float, pos: float | None) -> float:
     """Compute a fluorescence index.
 
     Parameters
@@ -155,7 +174,7 @@ def igg_cutoff_from_hist(
     igg_cfg: IgGCutoffConfig,
     transform_cfg: TransformConfig,
     nc_vals: np.ndarray,
-    pc_vals: Optional[np.ndarray] = None,
+    pc_vals: np.ndarray | None = None,
 ) -> float:
     """Estimate an IgG positivity cutoff from histograms.
 
@@ -168,7 +187,7 @@ def igg_cutoff_from_hist(
     nc_vals : numpy.ndarray
         Negative-control IgG values in transformed space.
     pc_vals : numpy.ndarray or None, optional
-        Positive-control IgG values in transformed space.
+        Positive-control IgG values in transformed space. Default is ``None``.
 
     Returns
     -------
@@ -205,7 +224,7 @@ def igg_cutoff_from_hist(
         if pc0.size >= int(igg_cfg.min_events_pc):
             pc = pc0
 
-    def _robust_range(x: np.ndarray) -> Tuple[float, float]:
+    def _robust_range(x: np.ndarray) -> tuple[float, float]:
         """Return a padded robust plotting range.
 
         Parameters
@@ -293,7 +312,7 @@ def get_igg_values_from_mask(
     events: np.ndarray,
     mask: np.ndarray,
     igg_channel: str,
-) -> Tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray]:
     """Return raw and transformed IgG values for masked events.
 
     Parameters
@@ -398,8 +417,8 @@ def build_igg_control_stats(
     transform_cfg: TransformConfig,
     nc_raw: np.ndarray,
     nc_t: np.ndarray,
-    pc_raw: Optional[np.ndarray] = None,
-    pc_t: Optional[np.ndarray] = None,
+    pc_raw: np.ndarray | None = None,
+    pc_t: np.ndarray | None = None,
 ) -> IgGControlStats:
     """Build IgG control statistics for one gate.
 
@@ -416,9 +435,9 @@ def build_igg_control_stats(
     nc_t : numpy.ndarray
         Negative-control transformed IgG values.
     pc_raw : numpy.ndarray or None, optional
-        Positive-control raw IgG values.
+        Positive-control raw IgG values. Default is ``None``.
     pc_t : numpy.ndarray or None, optional
-        Positive-control transformed IgG values.
+        Positive-control transformed IgG values. Default is ``None``.
 
     Returns
     -------
@@ -463,7 +482,7 @@ def compute_igg_readouts(
     raw_vals: np.ndarray,
     t_vals: np.ndarray,
     control: IgGControlStats,
-) -> Dict[str, float]:
+) -> dict[str, float]:
     """Compute IgG readout metrics for one sample or file.
 
     Parameters

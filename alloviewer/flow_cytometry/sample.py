@@ -1,7 +1,7 @@
+"""Represent samples and datasets and resolve their source files."""
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, List, Optional
 
 from .fcs_file import FCSFile
 
@@ -69,6 +69,11 @@ class Sample:
     fcs_kwargs : dict or None, optional
         Keyword arguments passed to :class:`FCSFile`.
 
+    Raises
+    ------
+    ValueError
+        If ``file_paths`` is empty.
+
     Attributes
     ----------
     name : str
@@ -79,20 +84,33 @@ class Sample:
         Stored FCS file paths.
     files : list of FCSFile
         Loaded FCS file objects.
-
-    Raises
-    ------
-    ValueError
-        If ``file_paths`` is empty.
     """
 
     def __init__(
         self,
         name: str,
         role: str,
-        file_paths: List[str],
-        fcs_kwargs: Optional[Dict] = None,
+        file_paths: list[str],
+        fcs_kwargs: dict | None = None,
     ) -> None:
+        """Store sample metadata and load every supplied FCS file.
+
+        Parameters
+        ----------
+        name : str
+            Sample name.
+        role : str
+            Sample role: NC for negative control, PC for positive control, or SAMPLE.
+        file_paths : list of str
+            Paths to FCS files belonging to the sample.
+        fcs_kwargs : dict or None, optional
+            Keyword arguments passed to :class:`FCSFile`. Default is ``None``.
+
+        Raises
+        ------
+        ValueError
+            file_paths must have at least one entry.
+        """
         if fcs_kwargs is None:
             fcs_kwargs = {}
 
@@ -134,10 +152,17 @@ class Dataset:
         Stored samples.
     """
 
-    def __init__(self, samples: List[Sample]) -> None:
+    def __init__(self, samples: list[Sample]) -> None:
+        """Store the supplied sample collection.
+
+        Parameters
+        ----------
+        samples : list of Sample
+            Samples included in the dataset.
+        """
         self.samples = samples
 
-    def get(self, role: str) -> List[Sample]:
+    def get(self, role: str) -> list[Sample]:
         """Return samples with a given role.
 
         Parameters

@@ -1,7 +1,9 @@
+"""Declare the random generator and parameter range types used by the simulator."""
+from typing import Union
+
 import numpy as np
-from typing import Union, Tuple
 
 RNG = np.random.Generator
-NumOrRange = Union[int, float, Tuple[float, float], Tuple[int, int]]
-ChannelRange = Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]
+NumOrRange = Union[int, float, tuple[float, float], tuple[int, int]]
+ChannelRange = tuple[tuple[float, float], tuple[float, float], tuple[float, float]]
 

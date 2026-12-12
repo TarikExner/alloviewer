@@ -1,9 +1,9 @@
+"""Run the main, supplementary and simulator figure generators."""
 from .figure_1 import figure_1_generation
 from .figure_2 import figure_2_generation
 from .figure_3 import figure_3_generation
 from .figure_4 import figure_4_generation
 from .figure_5 import figure_5_generation
-
 from .figure_S1 import figure_S1_generation
 from .figure_S2 import figure_S2_generation
 from .figure_S3 import figure_S3_generation
@@ -64,6 +64,14 @@ DIRECTORIES = {
 
 def generate_all_figures(DIRECTORIES: dict):
 
+    """Generate main figures 1–5, supplementary figures S1–S10 and simulator sweeps.
+
+    Parameters
+    ----------
+    DIRECTORIES : dict
+        Keyword arguments passed to each figure generator, including the input and
+        output directories.
+    """
     figure_1_generation(**DIRECTORIES)
     figure_2_generation(**DIRECTORIES)
     figure_3_generation(**DIRECTORIES)

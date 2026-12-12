@@ -1,17 +1,18 @@
+"""Group named monochrome acquisitions and combine them into RGB images."""
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Sequence, Tuple, Union
 
 import cv2
 import numpy as np
 
 from .io import open_image
 from .utils import (
-    ChannelCombineReport,
     IMAGE_EXTS,
+    ChannelCombineReport,
     SourceType,
     common_output_dtype,
     detect_channel_from_name,
@@ -32,6 +33,15 @@ class NamedImageSource:
     source : SourceType
         Image source. Supported values are paths, bytes, bytearray objects, and
         file-like objects.
+
+    Attributes
+    ----------
+    name : str
+        Original filename or display name. Used for channel detection and
+        output naming.
+    source : SourceType
+        Image source. Supported values are paths, bytes, bytearray objects, and
+        file-like objects.
     """
 
     name: str
@@ -43,6 +53,15 @@ class CombinedRGBImage:
     """Combined in-memory RGB image.
 
     Parameters
+    ----------
+    array : numpy.ndarray
+        RGB image in ``(H, W, 3)`` layout. Raw values are preserved.
+    output_name : str
+        Suggested output filename.
+    report : ChannelCombineReport
+        Metadata and warnings for the channel-combination step.
+
+    Attributes
     ----------
     array : numpy.ndarray
         RGB image in ``(H, W, 3)`` layout. Raw values are preserved.
@@ -232,7 +251,7 @@ def combine_mono_rgb_sources(
     sources: Sequence[NamedImageSource],
     *,
     output_ext: str = ".tif",
-    max_mp: Optional[float] = 200.0,
+    max_mp: float | None = 200.0,
     require_complete_rgb: bool = True,
     error_on_unmatched: bool = False,
 ) -> list[CombinedRGBImage]:
@@ -247,13 +266,13 @@ def combine_mono_rgb_sources(
         Output filename extension. The default is ``".tif"``.
     max_mp : float or None, optional
         Maximum allowed image size in megapixels. Passed to :func:`open_image`.
-        If ``None``, no size limit is applied.
+        If ``None``, no size limit is applied. Default is ``200.0``.
     require_complete_rgb : bool, optional
         If ``True``, groups missing any RGB channel are skipped. If ``False``,
-        missing channels are filled with zeros.
+        missing channels are filled with zeros. Default is ``True``.
     error_on_unmatched : bool, optional
         If ``True``, raise an error for files that cannot be assigned to a
-        channel.
+        channel. Default is ``False``.
 
     Returns
     -------
@@ -297,7 +316,7 @@ def combine_mono_rgb_sources(
 
         channels: dict[str, np.ndarray] = {}
         input_paths: dict[str, str] = {}
-        reference_shape: Optional[Tuple[int, int]] = None
+        reference_shape: tuple[int, int] | None = None
 
         for ch in ("r", "g", "b"):
             if ch not in channel_items:
@@ -384,7 +403,7 @@ def combine_mono_rgb_sources(
 
 def save_rgb_image(
     rgb: np.ndarray,
-    output_path: Union[str, Path],
+    output_path: str | Path,
     *,
     overwrite: bool = False,
 ) -> Path:
@@ -489,13 +508,13 @@ def encode_rgb_image(
 
 
 def combine_mono_rgb_folder(
-    folder: Union[str, Path],
-    output_folder: Union[str, Path],
+    folder: str | Path,
+    output_folder: str | Path,
     *,
-    base_dir: Optional[Union[str, Path]] = None,
+    base_dir: str | Path | None = None,
     output_ext: str = ".tif",
     overwrite: bool = False,
-    max_mp: Optional[float] = 200.0,
+    max_mp: float | None = 200.0,
     require_complete_rgb: bool = True,
     error_on_unmatched: bool = False,
 ) -> list[ChannelCombineReport]:
@@ -509,19 +528,20 @@ def combine_mono_rgb_folder(
         Folder where combined RGB images are written.
     base_dir : str or pathlib.Path or None, optional
         Optional root directory used to resolve relative input and output
-        folders.
+        folders. Default is ``None``.
     output_ext : str, optional
         Output image extension. The default is ``".tif"``.
     overwrite : bool, optional
         If ``True``, replace existing output files. The default is ``False``.
     max_mp : float or None, optional
-        Maximum allowed image size in megapixels. Passed to :func:`open_image`.
+        Maximum allowed image size in megapixels. Passed to :func:`open_image`. Default is
+        ``200.0``.
     require_complete_rgb : bool, optional
         If ``True``, groups missing any RGB channel are skipped. If ``False``,
-        missing channels are filled with zeros.
+        missing channels are filled with zeros. Default is ``True``.
     error_on_unmatched : bool, optional
         If ``True``, raise an error for files that cannot be assigned to a
-        channel.
+        channel. Default is ``False``.
 
     Returns
     -------

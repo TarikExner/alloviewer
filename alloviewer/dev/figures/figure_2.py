@@ -1,44 +1,66 @@
+"""Compare real camera images with style-adjusted simulations."""
 from __future__ import annotations
 
 import os
 import pickle
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Optional, Sequence, Tuple
 
 import numpy as np
 from matplotlib import pyplot as plt
-from matplotlib.gridspec import GridSpec, SubplotSpec
-from matplotlib.figure import Figure
 from matplotlib.axes import Axes
-
-from sklearn.preprocessing import StandardScaler
+from matplotlib.figure import Figure
+from matplotlib.gridspec import GridSpec, SubplotSpec
 from sklearn.decomposition import PCA
+from sklearn.preprocessing import StandardScaler
 
-from . import figure_config as cfg
-from . import figure_utils as utils
-
-from alloviewer.image_analysis.io import load_image
-from alloviewer.dev.segmentation.image_simulation import simulate_image
 from alloviewer.dev.segmentation.image_simulation import (
-    apply_camera_style,
     CameraStyleConfig,
+    apply_camera_style,
     load_or_build_quantile_band_cache,
+    simulate_image,
 )
 from alloviewer.dev.segmentation.image_simulation.camera_style_config import (
     STYLE_PARAMS_REGISTRY,
     with_histogram_adherence,
 )
-from .camera_style_utils import (
-    get_feature_cache_path,
-    collect_synthetic_feature_rows_from_dataset,
-)
+from alloviewer.image_analysis.io import load_image
 
 from ..segmentation.dataset_io import DiskSimCellsDataset
+from . import figure_config as cfg
+from . import figure_utils as utils
+from .camera_style_utils import (
+    collect_synthetic_feature_rows_from_dataset,
+    get_feature_cache_path,
+)
 
 
 def crop_image(image, x, y, width, height):
-    """
-    Crop an image using top-left corner (x, y) and crop size.
+    """Crop an image using top-left corner (x, y) and crop size.
+
+    Parameters
+    ----------
+    image : numpy.ndarray
+        Input image array; channel order and normalization follow the calling pipeline.
+    x : object
+        Horizontal column coordinate in pixels.
+    y : object
+        Vertical row coordinate in pixels.
+    width : object
+        Width of the selected image region, in pixels.
+    height : object
+        Height of the selected image region, in pixels.
+
+    Returns
+    -------
+    object
+        Array region starting at the requested top-left corner.
+
+    Raises
+    ------
+    ValueError
+        x and y must be >= 0 width and height must be > 0 Crop region goes outside image
+        bounds
     """
     h, w = image.shape[:2]
 
@@ -60,8 +82,29 @@ def plot_rgb_histogram(
     value_range: tuple[int, int] | tuple[float, float] | None = None,
     linewidth: float = 0.5,
 ) -> None:
-    """
-    Plot RGB histogram curves onto an existing axis.
+    """Plot RGB histogram curves onto an existing axis.
+
+    Parameters
+    ----------
+    ax : Axes
+        Matplotlib axis receiving the plot or formatting changes.
+    image : numpy.ndarray
+        Input image array; channel order and normalization follow the calling pipeline.
+    bins : int
+        Number of histogram bins, or explicit bin edges where supported by the called
+        histogram routine. Default is ``256``.
+    density : bool
+        Whether histogram counts are normalized to a probability density. Default is
+        ``True``.
+    value_range : tuple[int, int] | tuple[float, float] | None
+        Lower and upper histogram bounds. Default is ``None``.
+    linewidth : float
+        Line width used to render the curve or outline. Default is ``0.5``.
+
+    Raises
+    ------
+    ValueError
+        image must have shape (H, W, 3)
     """
     if image.ndim != 3 or image.shape[2] != 3:
         raise ValueError("image must have shape (H, W, 3)")
@@ -75,7 +118,7 @@ def plot_rgb_histogram(
     channel_names = ["Red", "Green", "Blue"]
     channel_colors = ["red", "green", "blue"]
 
-    for i, (name, color) in enumerate(zip(channel_names, channel_colors)):
+    for i, (name, color) in enumerate(zip(channel_names, channel_colors, strict=False)):
         values = image[..., i].ravel()
         hist, bin_edges = np.histogram(
             values,
@@ -101,9 +144,27 @@ def plot_rgb_histogram(
 def _select_pca_features(
     feature_names: Sequence[str],
     normalized: bool,
-    feature_subset: Optional[Sequence[str]] = None,
+    feature_subset: Sequence[str] | None = None,
     drop_size_features: bool = True,
 ) -> list[str]:
+    """Select PCA features, honoring an explicit subset before default exclusions.
+
+    Parameters
+    ----------
+    feature_names : Sequence[str]
+        Feature column names in their intended order.
+    normalized : bool
+        Whether to use features computed from UNet-normalized images.
+    feature_subset : Optional[Sequence[str]]
+        Explicit feature names to retain; None uses the default feature selection.
+    drop_size_features : bool
+        Whether to exclude image-size features from the comparison. Default is ``True``.
+
+    Returns
+    -------
+    list[str]
+        PCA features, honoring an explicit subset before default exclusions.
+    """
     if feature_subset is not None:
         return list(feature_subset)
 
@@ -141,22 +202,72 @@ def plot_real_and_synthetic_pca(
     cache_path: str | Path = "",
     n_synthetic: int = 100,
     normalized: bool = True,
-    feature_subset: Optional[Sequence[str]] = None,
+    feature_subset: Sequence[str] | None = None,
     drop_size_features: bool = True,
     hist_bins: int = 16,
     percentiles: Sequence[float] = (1, 5, 25, 50, 75, 95, 99),
-    sample_pixels: Optional[int] = 300_000,
+    sample_pixels: int | None = 300_000,
     rng_seed: int = 0,
     alpha_real: float = 0.45,
     alpha_syn: float = 0.80,
     s_real: float = 16,
     s_syn: float = 36,
     use_first_tile_only: bool = True,
-    normalized_hist_range: Tuple[float, float] = (-3.0, 3.0),
-    title: Optional[str] = None,
+    normalized_hist_range: tuple[float, float] = (-3.0, 3.0),
+    title: str | None = None,
 ) -> None:
-    """
-    PCA comparison between real images and dataset images, plotted onto an axis.
+    """PCA comparison between real images and dataset images, plotted onto an axis.
+
+    Parameters
+    ----------
+    ax : Axes
+        Matplotlib axis receiving the plot or formatting changes.
+    dataset : object
+        Image dataset supplying synthetic samples, targets, and metadata.
+    cache_path : str | Path
+        Path to the persisted intermediate-data cache. Default is ``''``.
+    n_synthetic : int
+        Number of synthetic images or samples requested for the comparison. Default is
+        ``100``.
+    normalized : bool
+        Whether to use features computed from UNet-normalized images. Default is ``True``.
+    feature_subset : Optional[Sequence[str]]
+        Explicit feature names to retain; None uses the default feature selection.
+    drop_size_features : bool
+        Whether to exclude image-size features from the comparison. Default is ``True``.
+    hist_bins : int
+        Number of histogram bins. Default is ``16``.
+    percentiles : Sequence[float]
+        Percentiles to include as image-distribution features. Default is ``(1, 5, 25, 50,
+        75, 95, 99)``.
+    sample_pixels : Optional[int]
+        Maximum number of pixels sampled per image for feature estimation. Default is
+        ``300000``.
+    rng_seed : int
+        Seed used to initialize random sampling. Default is ``0``.
+    alpha_real : float
+        Opacity of plotted points representing real images. Default is ``0.45``.
+    alpha_syn : float
+        Opacity of plotted points representing synthetic images. Default is ``0.8``.
+    s_real : float
+        Scatter-marker area for real-image points. Default is ``16``.
+    s_syn : float
+        Scatter-marker area for synthetic-image points. Default is ``36``.
+    use_first_tile_only : bool
+        Whether to use only the first tile from each source image. Default is ``True``.
+    normalized_hist_range : Tuple[float, float]
+        Value interval used for histograms of normalized image channels. Default is ``(-3.0,
+        3.0)``.
+    title : Optional[str]
+        Text displayed as the plot or panel title. Default is ``None``.
+
+    Raises
+    ------
+    FileNotFoundError
+        Cache file not found: {final_cache_path}
+    ValueError
+        No features selected for PCA Need at least two images for PCA. Need at least two
+        finite features for PCA.
     """
     final_cache_path = get_feature_cache_path(
         cache_path=cache_path,
@@ -203,7 +314,7 @@ def plot_real_and_synthetic_pca(
     finite_cols = np.all(np.isfinite(X), axis=0)
     if not finite_cols.all():
         feature_names_used = [
-            f for f, keep in zip(feature_names_used, finite_cols)
+            f for f, keep in zip(feature_names_used, finite_cols, strict=False)
             if keep
         ]
         X = X[:, finite_cols]
@@ -312,6 +423,13 @@ def plot_real_and_synthetic_pca(
 
 
 def _get_simulated_image():
+    """Generate the configured demonstration image and its segmentation targets.
+
+    Returns
+    -------
+    tuple
+        Tuple containing ``sim_img``, ``targets``, in that order.
+    """
     sim_img, _, targets = simulate_image(
         H=1024,
         W=1300,
@@ -442,6 +560,18 @@ def _get_simulated_image():
 
 
 def _build_quantile_folders(ext_images_dir: str | Path) -> list[str]:
+    """Build paths for the fixed anonymous runs used to calibrate camera-style quantiles.
+
+    Parameters
+    ----------
+    ext_images_dir : str | Path
+        Root directory containing external microscopy image sets.
+
+    Returns
+    -------
+    list[str]
+        Paths for the fixed anonymous runs used to calibrate camera-style quantiles.
+    """
     ext_images_dir = Path(ext_images_dir)
 
     return [
@@ -472,12 +602,57 @@ def _generate_main_figure(
     figure_output_dir,
     figure_name,
 ) -> None:
+    """Compare source images, camera adjustments and simulated image features in Figure
+    2.
+
+    Parameters
+    ----------
+    mic_img : numpy.ndarray
+        Microscope example.
+    gp_img : numpy.ndarray
+        Google Pixel example.
+    iphone_img : numpy.ndarray
+        iPhone example.
+    mono_img : numpy.ndarray
+        Monochrome example.
+    sim_img : numpy.ndarray
+        Unadjusted simulated image.
+    mic_adj : numpy.ndarray
+        Simulation adjusted to the microscope style.
+    gp_adj : numpy.ndarray
+        Simulation adjusted to the Google Pixel style.
+    iphone_adj : numpy.ndarray
+        Simulation adjusted to the iPhone style.
+    mono_adj : numpy.ndarray
+        Simulation adjusted to the monochrome style.
+    ds : object
+        Dataset supplied to the feature comparison.
+    style_cache_path : str or pathlib.Path
+        Location of the cached camera-style information.
+    figure_output_dir : str
+        Destination directory for the rendered figures.
+    figure_name : str
+        Output filename stem.
+    """
     def generate_subfigure_a(
         fig: Figure,
         ax: Axes,
         gs: SubplotSpec,
         subfigure_label: str,
     ) -> None:
+        """Show the simulated image and four camera examples above their histograms.
+
+        Parameters
+        ----------
+        fig : Figure
+            Matplotlib figure receiving the panel.
+        ax : Axes
+            Axes on which to draw or position the panel label.
+        gs : SubplotSpec
+            Subplot slot for this panel and its child axes.
+        subfigure_label : str
+            Letter displayed beside the panel.
+        """
         ax.axis("off")
         utils.figure_label(ax, subfigure_label, x=0)
         fig_sgs = gs.subgridspec(2, 5)
@@ -531,6 +706,23 @@ def _generate_main_figure(
         gs: SubplotSpec,
         subfigure_label: str,
     ) -> None:
+        """Draw panel B of Figure 2 on the supplied figure and subplot grid.
+
+        Parameters
+        ----------
+        fig : Figure
+            Matplotlib figure containing the subplot grid.
+        ax : Axes
+            Matplotlib axis receiving the plot or formatting changes.
+        gs : SubplotSpec
+            Subplot specification defining the area available to this panel.
+        subfigure_label : str
+            Panel label drawn next to the subplot.
+
+        Notes
+        -----
+        Uses the panel data and display settings prepared by this module. Adds artists to the supplied Matplotlib figure.
+        """
         ax.axis("off")
         utils.figure_label(ax, subfigure_label, x=0)
         fig_sgs = gs.subgridspec(1, 1)
@@ -549,6 +741,23 @@ def _generate_main_figure(
         gs: SubplotSpec,
         subfigure_label: str,
     ) -> None:
+        """Draw panel C of Figure 2 on the supplied figure and subplot grid.
+
+        Parameters
+        ----------
+        fig : Figure
+            Matplotlib figure containing the subplot grid.
+        ax : Axes
+            Matplotlib axis receiving the plot or formatting changes.
+        gs : SubplotSpec
+            Subplot specification defining the area available to this panel.
+        subfigure_label : str
+            Panel label drawn next to the subplot.
+
+        Notes
+        -----
+        Uses the panel data and display settings prepared by this module. Adds artists to the supplied Matplotlib figure.
+        """
         ax.axis("off")
         utils.figure_label(ax, subfigure_label, x=0)
         fig_sgs = gs.subgridspec(2, 5)
@@ -641,6 +850,21 @@ def figure_2_generation(
     figure_output_dir,
     **kwargs,
 ):
+    """Prepare the data and generate Figure 2 showing real and simulated camera styles and their feature distributions.
+
+    Parameters
+    ----------
+    validation_results_dir : str
+        Directory containing cached validation tables and analysis results.
+    show_images_dir : str or os.PathLike
+        Directory containing example images used in the figure.
+    ext_images_dir : str or os.PathLike
+        Root directory containing external microscopy image sets.
+    figure_output_dir : str or os.PathLike
+        Directory in which the figure files are written.
+    **kwargs : dict
+        Accepted by the interface but not read by this implementation.
+    """
     ds = DiskSimCellsDataset(
         os.path.join(validation_results_dir, "test_ds_diverse_mc.ds")
     )

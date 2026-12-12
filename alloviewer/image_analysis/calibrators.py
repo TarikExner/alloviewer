@@ -1,8 +1,10 @@
+"""Fit control-based reference values and intensity distributions."""
+from typing import Any
+
 import numpy as np
-from typing import List, Dict, Any
 
 
-def _rg_array(wells: List[List[Dict[str, Any]]]) -> np.ndarray:
+def _rg_array(wells: list[list[dict[str, Any]]]) -> np.ndarray:
     """Return ROI-level red/green ratios from nested well data.
 
     Parameters
@@ -48,7 +50,7 @@ def _safe_std(x: np.ndarray, floor: float = 1e-6) -> float:
     s = float(np.std(x, ddof=1)) if x.size > 1 else 0.0
     return max(s, floor)
 
-def _xy_array(wells: List[List[Dict[str, Any]]]) -> np.ndarray:
+def _xy_array(wells: list[list[dict[str, Any]]]) -> np.ndarray:
     """Return ROI-level red and green channel means as a 2D array.
 
     Parameters
@@ -73,15 +75,17 @@ def _xy_array(wells: List[List[Dict[str, Any]]]) -> np.ndarray:
 class PCNCMedianCalibrator:
     """Calibrate an R/G threshold from PC and NC median ratios.
 
+    Notes
+    -----
     The threshold is the midpoint between the median R/G ratio of positive
     control ROIs and the median R/G ratio of negative control ROIs.
     """
 
     def fit(
         self,
-        pc_wells: List[List[Dict[str, Any]]],
-        nc_wells: List[List[Dict[str, Any]]],
-    ) -> Dict[str, Any]:
+        pc_wells: list[list[dict[str, Any]]],
+        nc_wells: list[list[dict[str, Any]]],
+    ) -> dict[str, Any]:
         """Fit the median-based R/G calibration.
 
         Parameters
@@ -121,15 +125,17 @@ class PCNCMedianCalibrator:
 class PCNCMeanCalibrator:
     """Calibrate an R/G threshold from PC and NC mean ratios.
 
+    Notes
+    -----
     The threshold is the midpoint between the mean R/G ratio of positive
     control ROIs and the mean R/G ratio of negative control ROIs.
     """
 
     def fit(
         self,
-        pc_wells: List[List[Dict[str, Any]]],
-        nc_wells: List[List[Dict[str, Any]]],
-    ) -> Dict[str, Any]:
+        pc_wells: list[list[dict[str, Any]]],
+        nc_wells: list[list[dict[str, Any]]],
+    ) -> dict[str, Any]:
         """Fit the mean-based R/G calibration.
 
         Parameters
@@ -171,15 +177,17 @@ class PCNCMeanCalibrator:
 class PCNCGaussianRGCalibrator:
     """Fit one-dimensional Gaussian R/G models for PC and NC ROIs.
 
+    Notes
+    -----
     This calibrator estimates the mean and standard deviation of the R/G ratio
     separately for positive and negative control ROIs.
     """
 
     def fit(
         self,
-        pc_wells: List[List[Dict[str, Any]]],
-        nc_wells: List[List[Dict[str, Any]]],
-    ) -> Dict[str, Any]:
+        pc_wells: list[list[dict[str, Any]]],
+        nc_wells: list[list[dict[str, Any]]],
+    ) -> dict[str, Any]:
         """Fit Gaussian R/G parameters for positive and negative controls.
 
         Parameters
@@ -230,6 +238,8 @@ class PCNCGaussianRGCalibrator:
 class PCNCGaussian2DCalibrator:
     """Fit two-dimensional Gaussian models for PC and NC ROIs.
 
+    Notes
+    -----
     This calibrator models each ROI by its red- and green-channel mean
     intensities. It estimates one mean vector and one covariance matrix for
     positive controls and one pair for negative controls.
@@ -237,10 +247,10 @@ class PCNCGaussian2DCalibrator:
 
     def fit(
         self,
-        pc_wells: List[List[Dict[str, Any]]],
-        nc_wells: List[List[Dict[str, Any]]],
+        pc_wells: list[list[dict[str, Any]]],
+        nc_wells: list[list[dict[str, Any]]],
         eps: float = 1e-6,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Fit 2D Gaussian parameters for positive and negative controls.
 
         Parameters

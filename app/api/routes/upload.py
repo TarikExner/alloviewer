@@ -1,6 +1,7 @@
+"""Handle files uploaded for a job."""
+import unicodedata
 from pathlib import Path
 from typing import Literal
-import unicodedata
 from uuid import uuid4
 
 from fastapi import (
@@ -27,7 +28,6 @@ from app.services.job_registry import (
     update_job,
 )
 
-
 router = APIRouter(
     prefix="/api/jobs/{job_id}/uploads",
     tags=["uploads"],
@@ -35,6 +35,18 @@ router = APIRouter(
 
 
 def _duplicate_key(value: str) -> str:
+    """Normalize Unicode with NFKC and case-fold a path for duplicate checks.
+
+    Parameters
+    ----------
+    value : str
+        Input value to validate, convert, or format as specified by this helper.
+
+    Returns
+    -------
+    str
+        Unicode-normalized, case-folded path used to compare uploads.
+    """
     return unicodedata.normalize(
         "NFKC",
         value,
@@ -51,6 +63,36 @@ async def upload_job_files(
     files: list[UploadFile] = File(...),
     relative_paths: list[str] = Form(...),
 ):
+    """Validate and save uploaded image or FCS files inside a job directory.
+
+    Parameters
+    ----------
+    job_id : str
+        UUID string identifying the job within the configured data directory.
+    upload_kind : Literal['images', 'fcs']
+        Upload category selecting the image or FCS destination folder.
+    files : list[UploadFile]
+        Uploaded file objects, read as binary streams. Default is ``File(...)``.
+    relative_paths : list[str]
+        Submitted relative paths, one per uploaded file and in the same order. Default is
+        ``Form(...)``.
+
+    Returns
+    -------
+    dict
+        Saved-file records in submitted order, under the saved key.
+
+    Raises
+    ------
+    HTTPException
+        HTTP 400 for invalid or duplicate paths, 404 for an unknown job, 409 for a job
+        conflict, 413 for a file above the size limit or 415 for an unsupported
+        extension.
+
+    Notes
+    -----
+    Files and relative paths are paired in request order. Duplicate relative paths, duplicate image basenames, unsupported extensions, paths outside the target folder, and oversized files are rejected. Data is streamed to temporary files before replacement; temporary files are removed on failure.
+    """
     if len(files) != len(relative_paths):
         raise HTTPException(
             status_code=400,
@@ -116,7 +158,7 @@ async def upload_job_files(
         upload,
         raw_relative_path,
     ) in enumerate(
-        zip(files, relative_paths)
+        zip(files, relative_paths, strict=False)
     ):
         try:
             relative = (

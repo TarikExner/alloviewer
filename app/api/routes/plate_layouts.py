@@ -1,5 +1,6 @@
-from pathlib import Path
+"""Parse uploaded layout files and retrieve saved layouts."""
 import io
+from pathlib import Path
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
 
@@ -8,9 +9,7 @@ from alloviewer.image_analysis.services.layout_parser import (
 )
 from alloviewer.image_analysis.structs import (
     dc_to_dict,
-    parsed_plate_from_dict,
 )
-
 from app.config import LAYOUT_EXTENSIONS
 from app.services.job_paths import get_job_paths
 from app.services.job_registry import (
@@ -20,7 +19,6 @@ from app.services.job_registry import (
     write_json_atomic,
 )
 
-
 router = APIRouter(
     prefix="/api/jobs/{job_id}/plate-layout",
     tags=["plate-layouts"],
@@ -29,6 +27,26 @@ router = APIRouter(
 
 @router.post("")
 async def parse_layout(job_id: str, xlsx: UploadFile = File(...)):
+    """Store and parse an Excel PRA layout for an existing PRA job.
+
+    Parameters
+    ----------
+    job_id : str
+        UUID string identifying the job within the configured data directory.
+    xlsx : UploadFile
+        Uploaded .xlsx or .xlsm plate-layout workbook. Default is ``File(...)``.
+
+    Returns
+    -------
+    dict
+        Parsed layout including its job identifier and content hash.
+
+    Raises
+    ------
+    HTTPException
+        HTTP 400 for an unsupported or unreadable workbook, 404 for an unknown job or
+        409 for a job conflict.
+    """
     try:
         require_job_type(job_id, {"pra"})
     except FileNotFoundError:
@@ -77,6 +95,23 @@ async def parse_layout(job_id: str, xlsx: UploadFile = File(...)):
 
 @router.get("")
 async def get_layout(job_id: str):
+    """Read the parsed plate-layout JSON for a job.
+
+    Parameters
+    ----------
+    job_id : str
+        UUID string identifying the job within the configured data directory.
+
+    Returns
+    -------
+    dict
+        Previously parsed plate layout.
+
+    Raises
+    ------
+    HTTPException
+        HTTP 404 when no saved plate layout is available.
+    """
     paths = get_job_paths(job_id)
 
     if not paths.plate_layout.exists():

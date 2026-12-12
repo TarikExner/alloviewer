@@ -1,16 +1,16 @@
-import os
+"""Compare clustering parameters, accuracy and stage timings."""
 import json
+import os
+
 import pandas as pd
 import seaborn as sns
-
 from matplotlib import pyplot as plt
-from matplotlib.gridspec import GridSpec, SubplotSpec
-from matplotlib.figure import Figure
 from matplotlib.axes import Axes
+from matplotlib.figure import Figure
+from matplotlib.gridspec import GridSpec, SubplotSpec
 
-from . import figure_utils as utils
 from . import figure_config as cfg
-
+from . import figure_utils as utils
 
 GATE_DISPLAY_MAP = {
     "edge_exclusion": "Edge exclusion",
@@ -62,6 +62,18 @@ ALGO_DISPLAY_ORDER = [
 
 
 def _select_best_settings_per_algorithm(summary_df: pd.DataFrame) -> pd.DataFrame:
+    """Rank each algorithm's settings by mean F1 over the focus gates.
+
+    Parameters
+    ----------
+    summary_df : pandas.DataFrame
+        Flow validation summary by experiment, gate and algorithm setting.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Highest-scoring setting and score for each algorithm.
+    """
     focus_df = summary_df.loc[summary_df["gate"].isin(FOCUS_GATES)].copy()
 
     ranking_df = (
@@ -80,6 +92,18 @@ def _select_best_settings_per_algorithm(summary_df: pd.DataFrame) -> pd.DataFram
 
 
 def _prepare_runtime_data(summary_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Group validation scores and stage timings for the runtime panels.
+
+    Parameters
+    ----------
+    summary_df : pandas.DataFrame
+        Flow validation summary by experiment, gate and algorithm setting.
+
+    Returns
+    -------
+    tuple[pandas.DataFrame, pandas.DataFrame]
+        Accuracy versus runtime records and the per-algorithm stage breakdown.
+    """
     required_cols = {
         "experiment",
         "algorithm",
@@ -174,6 +198,20 @@ def _prepare_runtime_data(summary_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.Da
 
 
 def _param_label(algo: str, param_json: str) -> str:
+    """Format a clustering setting for the plot legend.
+
+    Parameters
+    ----------
+    algo : str
+        Clustering algorithm family.
+    param_json : str
+        Serialized dictionary of algorithm parameters.
+
+    Returns
+    -------
+    str
+        Algorithm-specific label for the parsed JSON values.
+    """
     params = json.loads(param_json)
 
     if algo == "parc":
@@ -189,6 +227,20 @@ def _param_label(algo: str, param_json: str) -> str:
 
 
 def _sort_key(algo: str, param_json: str):
+    """Extract the parameters used to order an algorithm's settings.
+
+    Parameters
+    ----------
+    algo : str
+        Clustering algorithm family.
+    param_json : str
+        Serialized dictionary of algorithm parameters.
+
+    Returns
+    -------
+    int, float, tuple or str
+        Numeric, tuple or text key for comparisons within one family.
+    """
     params = json.loads(param_json)
 
     if algo == "parc":
@@ -208,6 +260,20 @@ def _sort_key(algo: str, param_json: str):
 
 
 def _palette_for_algo(algo: str, n: int):
+    """Select colors for an algorithm's parameter settings.
+
+    Parameters
+    ----------
+    algo : str
+        Clustering algorithm family.
+    n : int
+        Number of settings to color.
+
+    Returns
+    -------
+    sequence
+        Sequence of colors for the requested family.
+    """
     if algo == "parc":
         return sns.color_palette("tab20", n_colors=n)
 
@@ -227,6 +293,21 @@ def _generate_subfigure_a(
     subfigure_label: str,
     summary_df: pd.DataFrame,
 ) -> None:
+    """Compare gate scores across clustering settings.
+
+    Parameters
+    ----------
+    fig : Figure
+        Matplotlib figure receiving the panel.
+    ax : Axes
+        Axes on which to draw or position the panel label.
+    gs : SubplotSpec
+        Subplot slot for this panel and its child axes.
+    subfigure_label : str
+        Letter displayed beside the panel.
+    summary_df : pandas.DataFrame
+        Flow validation summary by experiment, gate and algorithm setting.
+    """
     import matplotlib.patches as mpatches
 
     ax.axis("off")
@@ -294,7 +375,7 @@ def _generate_subfigure_a(
         )
 
         param_colors = _palette_for_algo(algo, len(param_order))
-        param_to_color = {p: c for p, c in zip(param_order, param_colors)}
+        param_to_color = {p: c for p, c in zip(param_order, param_colors, strict=False)}
 
         title_ax = fig.add_subplot(fig_sgs[0, i])
         annot_ax = fig.add_subplot(fig_sgs[1, i])
@@ -399,6 +480,21 @@ def _generate_subfigure_b(
     subfigure_label: str,
     scatter_df: pd.DataFrame,
 ) -> None:
+    """Plot accuracy against total runtime on a logarithmic time axis.
+
+    Parameters
+    ----------
+    fig : Figure
+        Matplotlib figure receiving the panel.
+    ax : Axes
+        Axes on which to draw or position the panel label.
+    gs : SubplotSpec
+        Subplot slot for this panel and its child axes.
+    subfigure_label : str
+        Letter displayed beside the panel.
+    scatter_df : pandas.DataFrame
+        Setting-level accuracy and runtime measurements.
+    """
     ax.axis("off")
     utils.figure_label(ax, subfigure_label, x=0)
 
@@ -449,6 +545,21 @@ def _generate_subfigure_c(
     subfigure_label: str,
     runtime_breakdown_df: pd.DataFrame,
 ) -> None:
+    """Show the contribution of each processing stage to runtime.
+
+    Parameters
+    ----------
+    fig : Figure
+        Matplotlib figure receiving the panel.
+    ax : Axes
+        Axes on which to draw or position the panel label.
+    gs : SubplotSpec
+        Subplot slot for this panel and its child axes.
+    subfigure_label : str
+        Letter displayed beside the panel.
+    runtime_breakdown_df : pandas.DataFrame
+        Stage timings grouped by algorithm.
+    """
     ax.axis("off")
     utils.figure_label(ax, subfigure_label, x=0)
 
@@ -481,7 +592,7 @@ def _generate_subfigure_c(
 
     bottoms = [0.0] * len(plot_df)
 
-    for stage_col, stage_label in zip(stage_cols, stage_labels):
+    for stage_col, stage_label in zip(stage_cols, stage_labels, strict=False):
         values = plot_df[stage_col].to_numpy(dtype=float)
 
         sub_ax.bar(
@@ -491,7 +602,7 @@ def _generate_subfigure_c(
             label=stage_label,
         )
 
-        bottoms = [b + v for b, v in zip(bottoms, values)]
+        bottoms = [b + v for b, v in zip(bottoms, values, strict=False)]
 
     sub_ax.set_xlabel("Clustering algorithm", fontsize=cfg.AXIS_LABEL_SIZE)
     sub_ax.set_ylabel("Mean runtime (s)", fontsize=cfg.AXIS_LABEL_SIZE)
@@ -522,6 +633,21 @@ def _generate_main_figure(
     figure_output_dir: str = "",
     figure_name: str = "",
 ):
+    """Assemble the flow parameter sweep and timing panels for Figure S9.
+
+    Parameters
+    ----------
+    summary_df : pandas.DataFrame
+        Flow validation summary by experiment, gate and algorithm setting.
+    scatter_df : pandas.DataFrame
+        Setting-level accuracy and runtime measurements.
+    runtime_breakdown_df : pandas.DataFrame
+        Stage timings grouped by algorithm.
+    figure_output_dir : str, optional
+        Destination directory for the rendered figures. Default is ``''``.
+    figure_name : str, optional
+        Output filename stem. Default is ``''``.
+    """
     fig = plt.figure(
         layout="constrained",
         figsize=(cfg.FIGURE_WIDTH_FULL, cfg.FIGURE_HEIGHT_FULL),
@@ -585,6 +711,17 @@ def figure_S9_generation(
     validation_results_dir: str,
     **kwargs,
 ):
+    """Prepare flow runtime comparisons and export Figure S9.
+
+    Parameters
+    ----------
+    figure_output_dir : str
+        Destination directory for the rendered figures.
+    validation_results_dir : str
+        Directory containing the saved validation results.
+    **kwargs : dict
+        Additional options accepted by the shared figure-generation interface.
+    """
     summary_path = os.path.join(validation_results_dir, "flow_validation_summary.csv")
 
     if not os.path.isfile(summary_path):

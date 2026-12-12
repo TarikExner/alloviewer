@@ -1,3 +1,4 @@
+"""Compare manual and automated flow gates, runtimes and IgG ratios by site."""
 from __future__ import annotations
 
 import gc
@@ -5,13 +6,13 @@ import json
 import os
 import time
 import tracemalloc
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
-from typing import Any, Generator, Literal, Optional
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
-
 from sklearn.metrics import confusion_matrix, f1_score, jaccard_score
 
 from ...flow_cytometry.fcs_file import FCSFile
@@ -80,7 +81,28 @@ PANEL_FFM = Panel(
 
 
 def _gt_gate_column(ground_truth_df: pd.DataFrame, canonical: str, dataset: str) -> str:
-    """Resolve a manual gate, accounting for Frankfurt's absent singlet gate."""
+    """Resolve a manual gate path for the selected center.
+
+    Parameters
+    ----------
+    ground_truth_df : pandas.DataFrame
+        Event table containing manual gate membership columns.
+    canonical : str
+        Full gate path in the standard hierarchy.
+    dataset : str
+        Center identifier used for panel and gate conventions.
+
+    Returns
+    -------
+    str
+        Matching column name. Frankfurt can omit the singlet level or use a unique
+        lymphocyte suffix.
+
+    Raises
+    ------
+    KeyError
+        No unique gate column can be resolved.
+    """
     if dataset == "Frankfurt":
         # The Frankfurt manual hierarchy does not include /singlets/.
         no_singlets = canonical.replace("/singlets", "")
@@ -107,6 +129,13 @@ def _gt_gate_column(ground_truth_df: pd.DataFrame, canonical: str, dataset: str)
 
 @contextmanager
 def _stage_timer() -> Generator[dict[str, float], None, None]:
+    """Yield a metric mapping and record elapsed seconds when the context exits.
+
+    Yields
+    ------
+    dict
+        Mutable mapping populated with runtime_s when the context exits.
+    """
     payload: dict[str, float] = {}
     t0 = time.perf_counter()
     try:
@@ -116,9 +145,10 @@ def _stage_timer() -> Generator[dict[str, float], None, None]:
 
 
 class MemoryMonitor:
-    """
-    Windows-safe memory monitor.
+    """Windows-safe memory monitor.
 
+    Notes
+    -----
     Preferred source:
     - psutil RSS for current process, if available
 
@@ -127,6 +157,7 @@ class MemoryMonitor:
     """
 
     def __init__(self) -> None:
+        """Start RSS or Python-allocation monitoring according to available dependencies."""
         self._use_psutil = psutil is not None
         self._process = psutil.Process(os.getpid()) if self._use_psutil else None
         self._rss_start_mb = self._get_rss_mb() if self._use_psutil else np.nan
@@ -139,10 +170,24 @@ class MemoryMonitor:
                 self._is_tracing_here = True
 
     def _get_rss_mb(self) -> float:
+        """Read resident memory from psutil and express it in MiB.
+
+        Returns
+        -------
+        float
+            Resident memory from psutil and express it in MiB.
+        """
         assert self._process is not None
         return float(self._process.memory_info().rss) / (1024.0 * 1024.0)
 
     def stop(self) -> dict[str, Any]:
+        """Collect memory measurements and stop tracing if this monitor started it.
+
+        Returns
+        -------
+        dict[str, Any]
+            Memory measurements and stop tracing if this monitor started it.
+        """
         out: dict[str, Any] = {}
 
         if self._use_psutil:
@@ -165,24 +210,96 @@ class MemoryMonitor:
 
 
 def _read_csv(data_dir: str, experiment: str) -> pd.DataFrame:
+    """Read the experiment's expression data from CSV.
+
+    Parameters
+    ----------
+    data_dir : str
+        Root containing the expression CSVs and experiment directories.
+    experiment : str
+        Experiment identifier used in directory and file names.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Event table with the source columns.
+    """
     return pd.read_csv(os.path.join(data_dir, f"{experiment}_expr_data.csv"))
 
 
 def _read_fcs(data_dir: str, experiment: str, fcs_file: str) -> FCSFile:
+    """Open one FCS file in its experiment folder.
+
+    Parameters
+    ----------
+    data_dir : str
+        Root containing the expression CSVs and experiment directories.
+    experiment : str
+        Experiment identifier used in directory and file names.
+    fcs_file : str
+        Name of the sample file within the experiment.
+
+    Returns
+    -------
+    FCSFile
+        File object for the selected sample.
+    """
     return FCSFile(os.path.join(data_dir, experiment, fcs_file))
 
 
 def _create_fcs_file_list(data_dir: str, experiment: str) -> list[str]:
+    """List names ending in .fcs in an experiment folder.
+
+    Parameters
+    ----------
+    data_dir : str
+        Root containing the expression CSVs and experiment directories.
+    experiment : str
+        Experiment identifier used in directory and file names.
+
+    Returns
+    -------
+    list[str]
+        Sorted filenames without their parent directory.
+    """
     file_list = os.listdir(os.path.join(data_dir, experiment))
     return sorted([file for file in file_list if file.endswith(".fcs")])
 
 
 def _create_fcs_file_list_full_path(data_dir: str, experiment: str) -> list[str]:
+    """Join each sorted FCS filename to its experiment path.
+
+    Parameters
+    ----------
+    data_dir : str
+        Root containing the expression CSVs and experiment directories.
+    experiment : str
+        Experiment identifier used in directory and file names.
+
+    Returns
+    -------
+    list[str]
+        Paths including the supplied data directory and experiment.
+    """
     fcs_files = _create_fcs_file_list(data_dir, experiment)
     return [os.path.join(data_dir, experiment, file) for file in fcs_files]
 
 
 def _create_dataset(data_dir: str, experiment: str) -> Dataset:
+    """Assemble a dataset from the experiment's FCS samples.
+
+    Parameters
+    ----------
+    data_dir : str
+        Root containing the expression CSVs and experiment directories.
+    experiment : str
+        Experiment identifier used in directory and file names.
+
+    Returns
+    -------
+    Dataset
+        Dataset containing the collected sample objects.
+    """
     role_map = pd.read_csv(os.path.join(data_dir, "role_map.csv"))
 
     fcs_files = _create_fcs_file_list(data_dir, experiment)
@@ -204,6 +321,30 @@ def _calculate_overlap(
     comp_vector: np.ndarray,
     overlap_fn: Literal["f1", "jaccard"],
 ) -> float:
+    """Compute support-weighted F1 or Jaccard agreement with a reference gate.
+
+    Parameters
+    ----------
+    ground_truth_df : pandas.DataFrame
+        Reference event table containing boolean gate columns.
+    gate : str
+        Population gate label; an empty string delegates selection to the result-view
+        builder.
+    comp_vector : numpy.ndarray
+        Predicted boolean event-selection mask aligned to the reference rows.
+    overlap_fn : Literal['f1', 'jaccard']
+        Agreement metric, either f1 or jaccard; the implementation uses support weighting.
+
+    Returns
+    -------
+    float
+        Support-weighted F1 or Jaccard agreement with a reference gate.
+
+    Raises
+    ------
+    ValueError
+        Unknown overlap_fn: {overlap_fn}
+    """
     gt_vector = ground_truth_df[gate].astype(bool).to_numpy()
     comp_vector = np.asarray(comp_vector, dtype=bool)
 
@@ -220,6 +361,23 @@ def _confusion_counts(
     gate: str,
     comp_vector: np.ndarray,
 ) -> dict[str, int]:
+    """Count true and false positives and negatives for a predicted event mask.
+
+    Parameters
+    ----------
+    ground_truth_df : pandas.DataFrame
+        Reference event table containing boolean gate columns.
+    gate : str
+        Population gate label; an empty string delegates selection to the result-view
+        builder.
+    comp_vector : numpy.ndarray
+        Predicted boolean event-selection mask aligned to the reference rows.
+
+    Returns
+    -------
+    dict[str, int]
+        Result mapping with keys ``tp``, ``tn``, ``fp``, ``fn``.
+    """
     gt_vector = ground_truth_df[gate].astype(bool).to_numpy()
     comp_vector = np.asarray(comp_vector, dtype=bool)
 
@@ -238,6 +396,32 @@ def _build_metric_row(
     gt_df: pd.DataFrame,
     comp_vector: np.ndarray,
 ) -> dict[str, Any]:
+    """Collect gate overlap, confusion counts, and algorithm settings for one file.
+
+    Parameters
+    ----------
+    experiment : str
+        Experiment identifier selecting the corresponding FCS files and reference table.
+    algorithm : str
+        Name selecting the clustering backend.
+    algorithm_params : dict[str, Any]
+        Parameter mapping for the selected clustering algorithm.
+    file_name : str
+        File path or unique basename identifying the selected FCS file.
+    gate_name : str
+        Human-readable name of the gate being scored.
+    gate_column : str
+        Reference-table column containing the gate membership mask.
+    gt_df : pandas.DataFrame
+        Reference event table for the selected file.
+    comp_vector : numpy.ndarray
+        Predicted boolean event-selection mask aligned to the reference rows.
+
+    Returns
+    -------
+    dict[str, Any]
+        Gate overlap, confusion counts, and algorithm settings for one file.
+    """
     comp_vector = np.asarray(comp_vector, dtype=bool)
     counts = _confusion_counts(gt_df, gate_column, comp_vector)
     return {
@@ -255,7 +439,19 @@ def _build_metric_row(
     }
 
 
-def _iter_sweep_configs(base_config: Optional[GatingConfig] = None):
+def _iter_sweep_configs(base_config: GatingConfig | None = None):
+    """Yield FlowSOM, PARC, and HDBSCAN parameter-sweep configurations.
+
+    Parameters
+    ----------
+    base_config : Optional[GatingConfig]
+        Base gating configuration copied for each sweep setting. Default is ``None``.
+
+    Yields
+    ------
+    dict
+        Algorithm name, its parameter mapping, and the corresponding GatingConfig.
+    """
     base = base_config or GatingConfig()
 
     flowsom_clusters = [1, 2, 4, 8, 15, 30]
@@ -309,7 +505,7 @@ def _compute_qc_and_lymphocyte_metrics(
     algorithm: str,
     algorithm_params: dict[str, Any],
     dataset: str = "Ulm",
-    panel: Optional[Panel] = None,
+    panel: Panel | None = None,
 ) -> tuple[
     list[dict[str, Any]],
     list[dict[str, Any]],
@@ -317,6 +513,31 @@ def _compute_qc_and_lymphocyte_metrics(
     dict[str, Any],
     dict[str, Any],
 ]:
+    """Apply quality and lymphocyte gates and compare them with manual masks.
+
+    Parameters
+    ----------
+    data_dir : str
+        Root containing the expression CSVs and experiment directories.
+    experiment : str
+        Experiment identifier used in directory and file names.
+    config : GatingConfig
+        Gating settings for this experiment.
+    algorithm : str
+        Clustering algorithm identifier.
+    algorithm_params : dict[str, Any]
+        Parameters for this clustering run.
+    dataset : str, optional
+        Center identifier used for panel and gate conventions. Default is ``'Ulm'``.
+    panel : Optional[Panel], optional
+        Panel defining the relevant marker channels. Default is ``None``.
+
+    Returns
+    -------
+    tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, float], dict[str, Any], dict[str, Any]]
+        File records, metric rows, stage times, marker cofactors and marker
+        thresholds, in order.
+    """
     panel = panel if panel is not None else PANEL_ULM
     skip_singlets = dataset == "Frankfurt"
     ground_truth_df = _read_csv(data_dir, experiment)
@@ -445,14 +666,39 @@ def _compute_qc_and_lymphocyte_metrics(
 
 
 def _median_finite(values: np.ndarray) -> float:
-    """Median of finite IgG intensities, or NaN for an empty gate."""
+    """Exclude nonfinite IgG measurements before taking the median.
+
+    Parameters
+    ----------
+    values : numpy.ndarray
+        Raw intensity measurements in the selected gate.
+
+    Returns
+    -------
+    float
+        Median of the finite values, or NaN for an empty selection.
+    """
     values = np.asarray(values, dtype=float)
     finite = values[np.isfinite(values)]
     return float(np.median(finite)) if finite.size else np.nan
 
 
 def _safe_median_ratio(sample_median: float, nc_median: float) -> tuple[float, str]:
-    """Return raw median IgG(sample) / median IgG(NC) without pseudocounts."""
+    """Divide a sample median by its negative control without a pseudocount.
+
+    Parameters
+    ----------
+    sample_median : float
+        Median intensity for the sample gate.
+    nc_median : float
+        Median intensity for the corresponding negative control.
+
+    Returns
+    -------
+    tuple[float, str]
+        Ratio and status. Missing medians or a nonpositive denominator produce NaN and
+        a reason.
+    """
     if not np.isfinite(sample_median):
         return np.nan, "empty_sample_gate"
     if not np.isfinite(nc_median):
@@ -473,8 +719,34 @@ def _igg_median_ratio_rows(
     panel: Panel,
     event_source: str,
 ) -> list[dict[str, Any]]:
-    """Untransformed FITC-A median ratios per file, lineage gate, and center.
+    """Compare untransformed IgG intensities for each lineage and sample.
 
+    Parameters
+    ----------
+    file_records : list[dict[str, Any]]
+        Sample records with event data and intermediate masks.
+    ground_truth_df : pandas.DataFrame
+        Event table containing manual gate membership columns.
+    experiment : str
+        Experiment identifier used in directory and file names.
+    dataset : str
+        Center identifier used for panel and gate conventions.
+    algorithm : str
+        Clustering algorithm identifier.
+    algorithm_params : dict[str, Any]
+        Parameters for this clustering run.
+    panel : Panel
+        Panel defining the relevant marker channels.
+    event_source : str
+        Event source label associated with the intensity measurements.
+
+    Returns
+    -------
+    list[dict[str, Any]]
+        Per-file ratios and status fields for manual and predicted gates.
+
+    Notes
+    -----
     Ground-truth masks come from the manual CD3+/CD19+ gates. Predicted masks
     come from the automated cluster classification, including the negative
     control itself. NC denominators are pooled over all NC files/events for
@@ -570,8 +842,38 @@ def _compute_cluster_metrics(
     marker_cofactors: dict[str, Any],
     marker_thresholds: dict[str, Any],
     dataset: str = "Ulm",
-    panel: Optional[Panel] = None,
+    panel: Panel | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, float], dict[str, Any], list[dict[str, Any]]]:
+    """Compare clustered cell populations with manual gates and calculate IgG ratios.
+
+    Parameters
+    ----------
+    file_records : list[dict[str, Any]]
+        Sample records with event data and intermediate masks.
+    ground_truth_df : pandas.DataFrame
+        Event table containing manual gate membership columns.
+    experiment : str
+        Experiment identifier used in directory and file names.
+    config : GatingConfig
+        Gating settings for this experiment.
+    algorithm : str
+        Clustering algorithm identifier.
+    algorithm_params : dict[str, Any]
+        Parameters for this clustering run.
+    marker_cofactors : dict[str, Any]
+        Marker-specific transformation cofactors.
+    marker_thresholds : dict[str, Any]
+        Marker thresholds used for population assignment.
+    dataset : str, optional
+        Center identifier used for panel and gate conventions. Default is ``'Ulm'``.
+    panel : Optional[Panel], optional
+        Panel defining the relevant marker channels. Default is ``None``.
+
+    Returns
+    -------
+    tuple[list[dict[str, Any]], dict[str, float], dict[str, Any], list[dict[str, Any]]]
+        Metric rows, elapsed times, stage details and IgG records.
+    """
     panel = panel if panel is not None else PANEL_ULM
     gt_t_cells = _gt_gate_column(ground_truth_df, CD3_GATE_CSV, dataset)
     gt_b_cells = _gt_gate_column(ground_truth_df, CD19_GATE_CSV, dataset)
@@ -704,6 +1006,31 @@ def run_single_flow_validation(
     dataset: str = "Ulm",
     return_igg_ratios: bool = False,
 ) -> tuple[pd.DataFrame, dict[str, Any]] | tuple[pd.DataFrame, dict[str, Any], pd.DataFrame]:
+    """Validate one experiment under a single clustering configuration.
+
+    Parameters
+    ----------
+    data_dir : str
+        Root containing the expression CSVs and experiment directories.
+    experiment : str
+        Experiment identifier used in directory and file names.
+    config : GatingConfig
+        Gating settings for this experiment.
+    algorithm : str
+        Clustering algorithm identifier.
+    algorithm_params : dict[str, Any]
+        Parameters for this clustering run.
+    dataset : str, optional
+        Center identifier used for panel and gate conventions. Default is ``'Ulm'``.
+    return_igg_ratios : bool, optional
+        Include a third result containing the IgG ratios. Default is ``False``.
+
+    Returns
+    -------
+    tuple[pandas.DataFrame, dict[str, Any]] | tuple[pandas.DataFrame, dict[str, Any], pandas.DataFrame]
+        Metrics and run metadata, followed by a ratio table only when
+        return_igg_ratios is true.
+    """
     panel = PANEL_FFM if dataset == "Frankfurt" else PANEL_ULM
     monitor = MemoryMonitor()
     overall_t0 = time.perf_counter()
@@ -765,29 +1092,41 @@ def run_single_flow_validation(
 
 def run_flow_validation(
     data_dir: str,
-    output_dir: Optional[str] = None,
-    base_config: Optional[GatingConfig] = None,
-    experiments_to_run: Optional[list[str]] = None,
-    frankfurt_data_dir: Optional[str] = "./flow_data_ffm",
-    frankfurt_experiments_to_run: Optional[list[str]] = None,
+    output_dir: str | None = None,
+    base_config: GatingConfig | None = None,
+    experiments_to_run: list[str] | None = None,
+    frankfurt_data_dir: str | None = "./flow_data_ffm",
+    frankfurt_experiments_to_run: list[str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Validate the Ulm and Frankfurt centers with the same parameter sweep.
+    """Run a shared parameter sweep for Ulm and optionally Frankfurt.
 
     Parameters
     ----------
-    data_dir:
-        Ulm root directory (normally ``./flow_data``).
-    frankfurt_data_dir:
-        Frankfurt root directory (normally ``./flow_data_ffm``). Pass None
-        to run only Ulm for backwards compatibility.
-    experiments_to_run:
-        Optional subset of Ulm experiments; None selects all 21.
-    frankfurt_experiments_to_run:
-        Optional subset of Frankfurt experiments; None selects all 50.
+    data_dir : str
+        Ulm data root, including the role map and experiment files.
+    output_dir : Optional[str], optional
+        Optional location for the exported validation tables. Default is ``None``.
+    base_config : Optional[GatingConfig], optional
+        Starting settings for the clustering sweep. Default is ``None``.
+    experiments_to_run : Optional[list[str]], optional
+        Subset of Ulm experiments, or None for the configured list. Default is
+        ``None``.
+    frankfurt_data_dir : Optional[str], optional
+        Frankfurt data root. None runs only the Ulm experiments. Default is
+        ``'./flow_data_ffm'``.
+    frankfurt_experiments_to_run : Optional[list[str]], optional
+        Subset of Frankfurt experiments, or None for the configured list. Default is
+        ``None``.
 
-    Each center must have a ``role_map.csv`` in its root directory and one
-    ``<experiment>_expr_data.csv`` next to each experiment's FCS folder.
-    The output CSVs contain a ``dataset`` column identifying the center.
+    Returns
+    -------
+    tuple[pandas.DataFrame, pandas.DataFrame, pandas.DataFrame]
+        Long-form metrics, aggregate summary and run information. Ratio records are
+        exported separately when output is enabled.
+
+    Notes
+    -----
+    Each center needs a role_map.csv and an expression CSV beside each experiment directory. The output tables identify the center in the dataset column.
     """
     ulm_experiments = (
         list(ULM_EXPERIMENTS) if experiments_to_run is None

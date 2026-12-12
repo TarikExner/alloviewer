@@ -49,22 +49,22 @@ from __future__ import annotations
 import argparse
 import gc
 import json
-import math
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any
 
 import numpy as np
 import pandas as pd
 import torch
-from torch.utils.data import DataLoader
-from tqdm import tqdm
 from scipy import ndimage as ndi
 from scipy import sparse
 from scipy.optimize import linear_sum_assignment
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
+from torch.utils.data import DataLoader
+from tqdm import tqdm
 
-from ..segmentation import TiledH5Dataset, UNET_MEAN, UNET_STD
+from ..segmentation import UNET_MEAN, UNET_STD, TiledH5Dataset
 from ..segmentation.utils import collate_no_meta
 from .config import TrainingValidationConfig
 from .imageJ_comparison import (
@@ -89,7 +89,23 @@ METHODS = ("UNet", "Cellpose", "imageJ")
 
 
 def _unet_normalized_to_rgb(tiles: np.ndarray) -> np.ndarray:
-    """Convert [T,3,H,W] dataset-normalized tiles back to RGB in [0, 1]."""
+    """Undo UNet normalization and clip the RGB channels.
+
+    Parameters
+    ----------
+    tiles : numpy.ndarray
+        Normalized tiled image with tile, channel, height and width axes.
+
+    Returns
+    -------
+    numpy.ndarray
+        Float32 tiles of shape (T, 3, H, W) in the interval [0, 1].
+
+    Raises
+    ------
+    ValueError
+        Channels or dimensions are incorrect, or a reconstructed value is nonfinite.
+    """
     if tiles.ndim != 4 or tiles.shape[1] != 3:
         raise ValueError(f"Expected UNet-normalized RGB [T,3,H,W], got {tiles.shape}")
     mean = np.asarray(UNET_MEAN, dtype=np.float32)[None, :, None, None]
@@ -106,7 +122,22 @@ def _full_rgb_from_tiles(
     tile_metas: list[dict[str, Any]],
     full_hw: tuple[int, int],
 ) -> np.ndarray:
-    """Reconstruct original RGB full image without using GT masks."""
+    """Reconstruct the full RGB image from normalized tiles.
+
+    Parameters
+    ----------
+    normalized_tiles : numpy.ndarray
+        UNet input tiles with channels first.
+    tile_metas : list[dict[str, Any]]
+        Placement records in the same order as the tiles.
+    full_hw : tuple[int, int]
+        Target image height and width.
+
+    Returns
+    -------
+    numpy.ndarray
+        Contiguous image of shape (height, width, 3).
+    """
     rgb_chw = stitch_float_tiles_mean(
         _unet_normalized_to_rgb(normalized_tiles), tile_metas, full_hw
     )
@@ -114,7 +145,23 @@ def _full_rgb_from_tiles(
 
 
 def _compact(labels: np.ndarray) -> np.ndarray:
-    """Map nonzero global instance IDs onto 1..N, without joining instances."""
+    """Map distinct positive instance IDs to consecutive numbers.
+
+    Parameters
+    ----------
+    labels : numpy.ndarray
+        Two-dimensional integer instance map with background label zero.
+
+    Returns
+    -------
+    numpy.ndarray
+        Relabeled grid preserving both background and instance membership.
+
+    Raises
+    ------
+    ValueError
+        The label grid is not a two-dimensional array of nonnegative integers.
+    """
     x = np.asarray(labels)
     if x.ndim != 2 or not np.issubdtype(x.dtype, np.integer) or np.any(x < 0):
         raise ValueError("Instances must be a nonnegative 2D integer array")
@@ -127,6 +174,22 @@ def _compact(labels: np.ndarray) -> np.ndarray:
 
 
 def _prf(tp: int, fp: int, fn: int) -> tuple[float, float, float]:
+    """Compute precision, recall and F1 from matched and unmatched counts.
+
+    Parameters
+    ----------
+    tp : int
+        Number of true positives.
+    fp : int
+        Number of false positives.
+    fn : int
+        Number of false negatives.
+
+    Returns
+    -------
+    tuple[float, float, float]
+        Precision, recall and F1. Three zero counts give three ones.
+    """
     if tp == fp == fn == 0:
         return 1.0, 1.0, 1.0
     precision = tp / (tp + fp) if tp + fp else 0.0
@@ -139,8 +202,31 @@ def _match_sparse_edges(
     gt_idx: np.ndarray, pred_idx: np.ndarray, score: np.ndarray,
     ng: int, npred: int, valid: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Maximum-cardinality one-to-one matching, then maximum overlap score.
+    """Find a one-to-one matching by component of the sparse candidate graph.
 
+    Parameters
+    ----------
+    gt_idx : numpy.ndarray
+        Zero-based reference vertex for each candidate edge.
+    pred_idx : numpy.ndarray
+        Zero-based prediction vertex for each candidate edge.
+    score : numpy.ndarray
+        Overlap score of each candidate edge.
+    ng : int
+        Number of reference instances.
+    npred : int
+        Number of predictions.
+    valid : numpy.ndarray
+        Mask selecting admissible candidate edges.
+
+    Returns
+    -------
+    tuple[numpy.ndarray, numpy.ndarray, numpy.ndarray]
+        Parallel reference indices, prediction indices and match scores. The matching
+        favors cardinality before total score.
+
+    Notes
+    -----
     Uses connected components of the sparse bipartite candidate graph instead
     of materializing an N_gt x N_prediction dense matrix. This matters for
     dense, full-resolution simulated wells containing many thousands of cells.
@@ -187,6 +273,20 @@ def _match_sparse_edges(
 
 
 def _centers(labels: np.ndarray, n_labels: int) -> np.ndarray:
+    """Calculate the mean location of each numbered instance.
+
+    Parameters
+    ----------
+    labels : numpy.ndarray
+        Two-dimensional integer instance map with background label zero.
+    n_labels : int
+        Number of consecutive positive labels.
+
+    Returns
+    -------
+    numpy.ndarray
+        Array of shape (n_labels, 2) in (row, column) order.
+    """
     if not n_labels:
         return np.empty((0, 2), dtype=float)
     ys, xs = np.nonzero(labels)
@@ -198,6 +298,23 @@ def _centers(labels: np.ndarray, n_labels: int) -> np.ndarray:
 
 
 def _boundary_f1(gt_fg: np.ndarray, pred_fg: np.ndarray, tolerance: int):
+    """Compare foreground boundaries within a pixel tolerance.
+
+    Parameters
+    ----------
+    gt_fg : numpy.ndarray
+        Binary reference foreground.
+    pred_fg : numpy.ndarray
+        Predicted foreground on the same pixel grid.
+    tolerance : int
+        Allowed distance in pixels between boundary points.
+
+    Returns
+    -------
+    tuple of float
+        Boundary precision, recall and F1. Two empty boundaries score one; a single
+        empty boundary scores zero.
+    """
     structure = np.ones((3, 3), dtype=bool)
     gt_boundary = gt_fg & ~ndi.binary_erosion(gt_fg, structure=structure)
     pred_boundary = pred_fg & ~ndi.binary_erosion(pred_fg, structure=structure)
@@ -219,8 +336,30 @@ def compare_simulated_instances(
     *,
     boundary_tolerance: int = 2,
 ) -> dict[str, Any]:
-    """Cell-level, pixel-level and object-overlap metrics on exact GT masks.
+    """Score predicted objects and pixels against exact simulated labels.
 
+    Parameters
+    ----------
+    reference : numpy.ndarray
+        Nonnegative two-dimensional reference instance labels.
+    predicted : numpy.ndarray
+        Predicted instances on the reference grid.
+    boundary_tolerance : int, optional
+        Nonnegative boundary matching distance in pixels. Default is ``2``.
+
+    Returns
+    -------
+    dict[str, Any]
+        Counts, overlap and boundary scores, center matches and object-level error
+        measures.
+
+    Raises
+    ------
+    ValueError
+        The tolerance is negative or the instance maps are invalid or differ in shape.
+
+    Notes
+    -----
     Counts: pixel TP/TN/FP/FN are binary foreground/background counts.
     Object TP/FP/FN use one-to-one matching at each stated IoU cutoff;
     there is no meaningful object-level TN. At IoU=0.5, mean matched-object
@@ -440,6 +579,22 @@ def _common_instance_metrics(
     *,
     boundary_tolerance: int,
 ) -> dict[str, Any]:
+    """Apply the same simulated scoring rules to a pair of label maps.
+
+    Parameters
+    ----------
+    gt_labels : numpy.ndarray
+        Simulated reference instance labels.
+    predicted_labels : numpy.ndarray
+        Predicted instance map aligned with the reference.
+    boundary_tolerance : int
+        Nonnegative boundary matching distance in pixels.
+
+    Returns
+    -------
+    dict[str, Any]
+        Full set of measurements from compare_simulated_instances.
+    """
     return compare_simulated_instances(
         gt_labels, predicted_labels, boundary_tolerance=boundary_tolerance
     )
@@ -457,8 +612,36 @@ def _cellpose_legacy_metrics(
     frac_positive: Any,
     params_out: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Compatible legacy columns that are meaningful for instance-only CP.
+    """Build compatible image-level fields from Cellpose instances.
 
+    Parameters
+    ----------
+    sample_idx : int
+        Index of the source sample.
+    inst_pred : numpy.ndarray
+        Cellpose instance labels.
+    inst_gt : numpy.ndarray
+        Reference instances for the full image.
+    cell_gt : numpy.ndarray
+        Reference cell foreground used for pixel overlap.
+    cfg : TrainingValidationConfig
+        Validation configuration including input and output settings.
+    src_path : str
+        Source identifier for the result record.
+    n_cells_full_meta : Any
+        Cell count recorded by the simulator.
+    frac_positive : Any
+        Positive fraction from the sample metadata.
+    params_out : Mapping[str, Any]
+        Simulation fields to include in the result.
+
+    Returns
+    -------
+    dict[str, Any]
+        Source metadata, counts and foreground overlap measurements.
+
+    Notes
+    -----
     We deliberately DO NOT invent probabilities or a center/energy heatmap.
     The legacy center_* and energy_* metrics are left NaN by pandas, while
     the directly comparable center_f1_r{4,6,8} metrics are computed separately.
@@ -495,7 +678,28 @@ def _summary_for_results(
     cellpose_version: str,
     cellpose_diameter: float,
 ) -> dict[str, Any]:
-    """Per-method/per-level macro means plus explicitly pooled confusion counts."""
+    """Calculate per-method averages and pooled counts by evaluation level.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        Per-sample measurements for the compared methods and levels.
+    gt_h5 : Path
+        Path of the HDF5 reference data.
+    imagej_h5 : Path
+        HDF5 source for the ImageJ comparison.
+    cellpose_name : str
+        Model identifier for the summary.
+    cellpose_version : str
+        Installed Cellpose version string.
+    cellpose_diameter : float
+        Expected cell diameter in pixels.
+
+    Returns
+    -------
+    dict[str, Any]
+        Summary for JSON export, including input and model details.
+    """
     excluded_cols = {
         "sample_idx", "tile_idx", "n_cells_full_meta", "frac_positive",
         "full_height", "full_width", "tile_x0", "tile_y0", "tile_height", "tile_width",
@@ -564,8 +768,20 @@ def _summary_for_results(
 
 
 def _supplementary_table(df: pd.DataFrame) -> pd.DataFrame:
-    """One readable summary row per method and evaluation level.
+    """Tabulate macro averages and pooled results by method and evaluation level.
 
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        Per-sample measurements for the compared methods and levels.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per method and level.
+
+    Notes
+    -----
     Report both macro averages of per-image (or per-tile) scores and pooled
     cell/pixel confusion counts. The image rows are the independent units.
     """
@@ -642,12 +858,61 @@ def validate_simulated_segmentation(
     cellpose_flow_threshold: float = 0.4,
     cellpose_cellprob_threshold: float = 0.0,
     boundary_tolerance: int = 2,
-    indices: Optional[Sequence[int]] = None,
-    stop: Optional[int] = None,
+    indices: Sequence[int] | None = None,
+    stop: int | None = None,
     metric_level: str = "both",
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Compare all three engines against simulated GT at full-image and tile level.
+    """Score UNet, Cellpose and ImageJ on matching simulated samples.
 
+    Parameters
+    ----------
+    segmenter : Any
+        Configured UNet segmenter.
+    imagej_segmenter : Any
+        ImageJ comparison engine with an instance segmenter.
+    cellpose_engine : Any
+        Cellpose model used for instance prediction.
+    cfg : TrainingValidationConfig
+        Validation configuration including input and output settings.
+    imagej_h5_path : str | Path
+        HDF5 path for the matching ImageJ samples.
+    cellpose_major : int
+        Installed Cellpose major version used to select the calling convention.
+    cellpose_version : str
+        Installed Cellpose version string.
+    cellpose_model_label : str
+        Label identifying the Cellpose model in the report.
+    cellpose_diameter : float, optional
+        Expected cell diameter in pixels. Default is ``10.0``.
+    cellpose_min_size : int, optional
+        Minimum object size in pixels for Cellpose. Default is ``3``.
+    cellpose_flow_threshold : float, optional
+        Cellpose flow error threshold. Default is ``0.4``.
+    cellpose_cellprob_threshold : float, optional
+        Cellpose cell probability threshold. Default is ``0.0``.
+    boundary_tolerance : int, optional
+        Nonnegative boundary matching distance in pixels. Default is ``2``.
+    indices : Optional[Sequence[int]], optional
+        Optional subset of dataset indices to load. Default is ``None``.
+    stop : Optional[int], optional
+        Positive maximum number of source images to process. Default is ``None``.
+    metric_level : str, optional
+        Use image, tile or both to select the output levels. Default is ``'both'``.
+
+    Returns
+    -------
+    tuple[pandas.DataFrame, dict[str, Any]]
+        Observation table and summary mapping, also exported when configured.
+
+    Raises
+    ------
+    ValueError
+        An evaluation setting or the ImageJ configuration is invalid.
+    RuntimeError
+        Reference and ImageJ datasets do not align.
+
+    Notes
+    -----
     ``segmenter`` and ``imagej_segmenter`` follow the same API as in the
     existing imageJ_comparison.py. ``cellpose_engine`` must implement eval().
     These injected engines allow checks without model checkpoints.
@@ -675,7 +940,7 @@ def validate_simulated_segmentation(
     )
     rows: list[dict[str, Any]] = []
     try:
-        iterator = zip(make_loader(gt_ds), make_loader(ij_ds))
+        iterator = zip(make_loader(gt_ds), make_loader(ij_ds), strict=False)
         with tqdm(total=min(len(gt_ds), stop or len(gt_ds)), desc="Simulated: UNet / Cellpose / ImageJ", unit="image") as bar:
             for position, (batch_gt, batch_ij) in enumerate(iterator):
                 if stop is not None and position >= stop:
@@ -862,13 +1127,13 @@ def run_simulated_segmentation_comparison(
     *,
     gt_h5_name: str = "fullres_ground_truth.h5",
     imagej_h5_name: str = "fullres_imageJ.h5",
-    model_file: Optional[str] = None,
+    model_file: str | None = None,
     force: bool = False,
-    device: Optional[str] = None,
+    device: str | None = None,
     workers: int = 0,
-    stop: Optional[int] = None,
-    indices: Optional[Sequence[int]] = None,
-    cellpose_model: Optional[str] = None,
+    stop: int | None = None,
+    indices: Sequence[int] | None = None,
+    cellpose_model: str | None = None,
     cellpose_diameter: float = 10.0,
     cellpose_min_size: int = 3,
     cellpose_flow_threshold: float = 0.4,
@@ -876,8 +1141,64 @@ def run_simulated_segmentation_comparison(
     boundary_tolerance: int = 2,
     metric_level: str = "both",
 ) -> pd.DataFrame:
-    """Run one CPIJ validation configuration and save CSV + JSON summary.
+    """Run a simulated comparison or read an existing output CSV.
 
+    Parameters
+    ----------
+    out_dir : str | Path
+        Directory for CSV and JSON results.
+    model_dir : str | Path
+        Directory containing the UNet weights.
+    h5_dir : str | Path
+        Directory containing the paired HDF5 inputs.
+    unet_mode : str, optional
+        UNet model size identifier. Default is ``'small'``.
+    seg_method : str, optional
+        Segmentation mode, conventional or inst_seg. Default is ``'inst_seg'``.
+    gt_h5_name : str, optional
+        Filename of the ground-truth HDF5 data. Default is
+        ``'fullres_ground_truth.h5'``.
+    imagej_h5_name : str, optional
+        Filename of the corresponding ImageJ dataset. Default is
+        ``'fullres_imageJ.h5'``.
+    model_file : Optional[str], optional
+        Checkpoint filename. None selects the name for the requested model size.
+        Default is ``None``.
+    force : bool, optional
+        Recompute even when the result CSV exists. Default is ``False``.
+    device : Optional[str], optional
+        Optional CPU or CUDA requirement checked against the loaded UNet. Default is
+        ``None``.
+    workers : int, optional
+        Data loader worker count; zero loads in the current process. Default is ``0``.
+    stop : Optional[int], optional
+        Positive maximum number of source images to process. Default is ``None``.
+    indices : Optional[Sequence[int]], optional
+        Optional subset of dataset indices to load. Default is ``None``.
+    cellpose_model : Optional[str], optional
+        Cellpose model identifier or path, or None for the version-specific default.
+        Default is ``None``.
+    cellpose_diameter : float, optional
+        Expected cell diameter in pixels. Default is ``10.0``.
+    cellpose_min_size : int, optional
+        Minimum object size in pixels for Cellpose. Default is ``3``.
+    cellpose_flow_threshold : float, optional
+        Cellpose flow error threshold. Default is ``0.4``.
+    cellpose_cellprob_threshold : float, optional
+        Cellpose cell probability threshold. Default is ``0.0``.
+    boundary_tolerance : int, optional
+        Nonnegative boundary matching distance in pixels. Default is ``2``.
+    metric_level : str, optional
+        Use image, tile or both to select the output levels. Default is ``'both'``.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Result rows for the selected configuration. The existing CSV takes precedence
+        unless force is true.
+
+    Notes
+    -----
     Existing output is reused unless force=True. Avoid reusing results from
     changed model/Cellpose settings; pass force=True or a separate output dir.
     """
@@ -940,6 +1261,13 @@ def run_simulated_segmentation_comparison(
 
 
 def make_parser() -> argparse.ArgumentParser:
+    """Define model, dataset and metric options for the simulated comparison.
+
+    Returns
+    -------
+    argparse.ArgumentParser
+        Argument parser ready for the command line.
+    """
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--out-dir", default="./results")
     p.add_argument("--model-dir", default="./models")
@@ -964,7 +1292,20 @@ def make_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
+    """Parse options and run the simulated comparison.
+
+    Parameters
+    ----------
+    argv : Optional[Sequence[str]], optional
+        Command-line arguments without the executable name. None uses the process
+        arguments. Default is ``None``.
+
+    Returns
+    -------
+    int
+        Zero on successful completion.
+    """
     args = make_parser().parse_args(argv)
     df = run_simulated_segmentation_comparison(
         out_dir=args.out_dir, model_dir=args.model_dir, h5_dir=args.h5_dir,

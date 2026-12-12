@@ -18,8 +18,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Literal
 
-import numpy as np
 import matplotlib.pyplot as plt
+import numpy as np
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 from matplotlib.gridspec import GridSpec, SubplotSpec
@@ -30,9 +30,10 @@ from skimage.segmentation import find_boundaries
 
 from alloviewer.dev.figures import figure_config as cfg
 from alloviewer.dev.figures import figure_utils as utils
+
 from .figure_data_generation import (
-    load_figure_s8_simulated_metrics,
     load_figure_s8_simulated_example,
+    load_figure_s8_simulated_metrics,
     plot_segmentation_supplement_metric,
 )
 
@@ -61,7 +62,36 @@ def prepare_figure_S8_data(
     tile_idx: int = 7,
     model_file: str | None = None,
 ) -> dict[str, Any]:
-    """Load CPIJ metrics and reconstruct one representative simulated field."""
+    """Load simulated scores and reconstruct a matching example field.
+
+    Parameters
+    ----------
+    validation_results_dir : str
+        Directory containing the saved validation results.
+    model_output_dir : str
+        Directory containing the trained model checkpoints.
+    h5_path : str
+        Directory containing the simulated HDF5 datasets.
+    metric_level : MetricLevel, optional
+        Use PER_IMAGE for image-level records or PER_TILE for separate tiles. Default
+        is ``'PER_IMAGE'``.
+    unet_size : str, optional
+        UNet checkpoint size to use. Default is ``'small'``.
+    seg_method : str, optional
+        Segmentation method identifier used for the comparison. Default is
+        ``'inst_seg'``.
+    img_index : int, optional
+        Index of the simulated scene to illustrate. Default is ``12``.
+    tile_idx : int, optional
+        Index of the tile within the selected scene. Default is ``7``.
+    model_file : str | None, optional
+        UNet checkpoint filename. Default is ``None``.
+
+    Returns
+    -------
+    dict[str, Any]
+        Comparison metrics, example image and label maps, and evaluation level.
+    """
     metrics, source = load_figure_s8_simulated_metrics(
         validation_results_dir,
         metrics=tuple(key for key, _ in S8_METRICS),
@@ -78,7 +108,18 @@ def prepare_figure_S8_data(
 
 
 def _instance_centers(labels: np.ndarray) -> np.ndarray:
-    """Centroids in (y,x) of nonzero instance IDs, in the displayed crop."""
+    """Find the visible centroid of each nonzero instance.
+
+    Parameters
+    ----------
+    labels : numpy.ndarray
+        Two-dimensional instance labels with background zero.
+
+    Returns
+    -------
+    numpy.ndarray
+        Array of (y, x) coordinates with two columns.
+    """
     yy, xx = np.nonzero(labels)
     if not len(yy):
         return np.empty((0, 2), dtype=float)
@@ -91,7 +132,18 @@ def _instance_centers(labels: np.ndarray) -> np.ndarray:
 
 
 def make_energy_from_instances(instances: np.ndarray) -> np.ndarray:
-    """Calculate normalized distance-transform energy for each instance."""
+    """Calculate distance-transform energy separately for each instance.
+
+    Parameters
+    ----------
+    instances : numpy.ndarray
+        Instance ID grid with zero for background.
+
+    Returns
+    -------
+    numpy.ndarray
+        Per-object normalized energy map on the original pixel grid.
+    """
 
     instances = np.asarray(instances)
     energy = np.zeros(instances.shape, dtype=np.float32)
@@ -132,7 +184,20 @@ def make_energy_from_instances(instances: np.ndarray) -> np.ndarray:
 
 
 def _visual_map(labels: np.ndarray, kind: str) -> np.ndarray:
-    """Plotting maps derived strictly from the final instance labels."""
+    """Derive a display layer from the final instance labels.
+
+    Parameters
+    ----------
+    labels : numpy.ndarray
+        Two-dimensional instance labels with background zero.
+    kind : str
+        Display layer: mask, boundary, centers or energy.
+
+    Returns
+    -------
+    numpy.ndarray
+        Mask, inner boundaries, centers or energy map.
+    """
     labels = np.asarray(labels)
     if labels.ndim != 2 or not np.issubdtype(labels.dtype, np.integer):
         raise ValueError("Expected a 2D integer instance-label map")
@@ -162,6 +227,21 @@ def _image_with_inset(
     inset_center: tuple[int, int],
     inset_box_px: int,
 ) -> None:
+    """Draw a field with an enlarged view around the requested center.
+
+    Parameters
+    ----------
+    ax : Axes
+        Axes on which to draw or position the panel label.
+    array : numpy.ndarray
+        Image or map to display.
+    cmap : str | None
+        Matplotlib colormap for scalar image data.
+    inset_center : tuple[int, int]
+        Center of the enlarged area in (row, column) pixels.
+    inset_box_px : int
+        Side length of the zoom region in pixels.
+    """
     options: dict[str, Any] = {"interpolation": "nearest"}
     if cmap is not None:
         options.update({"cmap": cmap, "vmin": 0.0, "vmax": 1.0})
@@ -201,6 +281,25 @@ def _generate_main_figure(
     inset_box_px: int = 96,
     max_strip_points: int | None = 400,
 ) -> None:
+    """Plot simulated test metrics and the corresponding example label maps.
+
+    Parameters
+    ----------
+    figure_data : dict[str, Any]
+        Prepared input tables and image data for the figure.
+    figure_output_dir : str
+        Destination directory for the rendered figures.
+    figure_name : str
+        Output filename stem.
+    inset_center : tuple[int, int], optional
+        Center of the enlarged area in (row, column) pixels. Default is ``(450,
+        150)``.
+    inset_box_px : int, optional
+        Side length of the zoom region in pixels. Default is ``96``.
+    max_strip_points : int | None, optional
+        Limit on displayed strip points. None shows all points. The box plot uses the
+        full selection. Default is ``400``.
+    """
     metrics = figure_data["metrics"]
     field = figure_data["field"]
     rgb_display = np.asarray(field["image"], dtype=np.float32)
@@ -208,6 +307,19 @@ def _generate_main_figure(
     def generate_subfigure_a(
         fig: Figure, ax: Axes, gs: SubplotSpec, letter: str
     ) -> None:
+        """Plot the simulated segmentation metric comparisons.
+
+        Parameters
+        ----------
+        fig : Figure
+            Matplotlib figure receiving the panel.
+        ax : Axes
+            Axes on which to draw or position the panel label.
+        gs : SubplotSpec
+            Subplot slot for this panel and its child axes.
+        letter : str
+            Panel letter.
+        """
         ax.axis("off")
         utils.figure_label(ax, letter, x=0)
         cells = gs.subgridspec(1, 4, wspace=0.35)
@@ -221,6 +333,19 @@ def _generate_main_figure(
     def generate_subfigure_b(
         fig: Figure, ax: Axes, gs: SubplotSpec, letter: str
     ) -> None:
+        """Plot the simulated image and instance-derived display maps.
+
+        Parameters
+        ----------
+        fig : Figure
+            Matplotlib figure receiving the panel.
+        ax : Axes
+            Axes on which to draw or position the panel label.
+        gs : SubplotSpec
+            Subplot slot for this panel and its child axes.
+        letter : str
+            Panel letter.
+        """
         ax.axis("off")
         utils.figure_label(ax, letter, x=0)
         cells = gs.subgridspec(3, 5, wspace=0.03, hspace=0.10)
@@ -275,7 +400,45 @@ def figure_S8_generation(
     max_strip_points: int | None = 400,
     **kwargs,
 ) -> None:
-    """Public S8 entry point: simulated CPIJ metrics and example energy maps."""
+    """Generate Figure S8 from simulated comparisons and a reconstructed example.
+
+    Parameters
+    ----------
+    figure_output_dir : str
+        Destination directory for the rendered figures.
+    model_output_dir : str
+        Directory containing the trained model checkpoints.
+    validation_results_dir : str
+        Directory containing the saved validation results.
+    h5_path : str
+        Directory containing the simulated HDF5 datasets.
+    metric_level : MetricLevel, optional
+        Use PER_IMAGE for image-level records or PER_TILE for separate tiles. Default
+        is ``'PER_IMAGE'``.
+    unet_size : str, optional
+        UNet checkpoint size to use. Default is ``'small'``.
+    seg_method : str, optional
+        Segmentation method identifier used for the comparison. Default is
+        ``'inst_seg'``.
+    img_index : int, optional
+        Index of the simulated scene to illustrate. Default is ``12``.
+    tile_idx : int, optional
+        Index of the tile within the selected scene. Default is ``7``.
+    model_file : str | None, optional
+        UNet checkpoint filename. Default is ``None``.
+    figure_name : str | None, optional
+        Output filename stem. Default is ``None``.
+    inset_center : tuple[int, int], optional
+        Center of the enlarged area in (row, column) pixels. Default is ``(450,
+        150)``.
+    inset_box_px : int, optional
+        Side length of the zoom region in pixels. Default is ``96``.
+    max_strip_points : int | None, optional
+        Limit on displayed strip points. None shows all points. The box plot uses the
+        full selection. Default is ``400``.
+    **kwargs : dict
+        Additional options accepted by the shared figure-generation interface.
+    """
     figure_data = prepare_figure_S8_data(
         validation_results_dir, model_output_dir, h5_path,
         metric_level=metric_level, unet_size=unet_size, seg_method=seg_method,
